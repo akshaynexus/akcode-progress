@@ -1,0 +1,16 @@
+[package]
+name = "akcode-progress"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency progress and ETA reporter for AK Code, T3 Code, Ghostty, and OSC 9;4 terminals"
+repository = "https://github.com/akshaynexus/akcode-progress"
+keywords = ["progress", "eta", "osc94", "cli", "akcode"]
+categories = ["command-line-interface", "development-tools"]
+
+[features]
+default = []
+indicatif = ["dep:indicatif"]
+
+[dependencies]
+indicatif = { version = "0.17", optional = true }

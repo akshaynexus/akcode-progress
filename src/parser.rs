@@ -1,0 +1,389 @@
+//! Automatic zero-dependency parsers for common CLI tool progress output:
+//! - OSC 9;4 escape sequences (`cargo`, `pnpm`, `uv`, Ghostty tools)
+//! - Android ROM / AOSP Soong (`[ 42% 18423/43820 2m31s remaining] ...`)
+//! - Ninja (`[120/400] Compiling ...`) and CMake (`[ 42%] Building ...`)
+//! - Downloads & transfers: `curl`, `wget`, `aria2c`, `rsync`, `git clone/fetch`
+
+use std::time::Duration;
+
+use crate::osc::ProgressState;
+
+/// Progress information parsed from a single line of CLI output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProgress {
+    pub state: ProgressState,
+    pub percent: Option<u8>,
+    pub label: Option<String>,
+    pub detail: Option<String>,
+    pub eta: Option<Duration>,
+}
+
+/// Attempts to parse progress and optional ETA from one stdout/stderr line.
+pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
+    if let Some(osc) = parse_osc94(line) {
+        return Some(osc);
+    }
+    let clean = strip_ansi_sgr(line);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    parse_soong_or_cmake_or_ninja(trimmed)
+        .or_else(|| parse_git_progress(trimmed))
+        .or_else(|| parse_aria2c(trimmed))
+        .or_else(|| parse_wget(trimmed))
+        .or_else(|| parse_rsync(trimmed))
+        .or_else(|| parse_curl_bar(trimmed))
+}
+
+fn parse_osc94(line: &str) -> Option<ParsedProgress> {
+    let start = line.find("\x1b]9;4;")?;
+    let body = &line[start + 6..];
+    let end = body
+        .find('\x07')
+        .or_else(|| body.find("\x1b\\"))
+        .unwrap_or(body.len());
+    let payload = &body[..end];
+    let mut parts = payload.splitn(3, ';');
+    let code: u8 = parts.next()?.trim().parse().ok()?;
+    let state = match code {
+        0 => ProgressState::Clear,
+        1 => ProgressState::Running,
+        2 => ProgressState::Error,
+        3 => ProgressState::Indeterminate,
+        4 => ProgressState::Paused,
+        _ => return None,
+    };
+    let percent = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|p| p.min(100));
+    let label = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(ParsedProgress {
+        state,
+        percent: if state == ProgressState::Clear || state == ProgressState::Indeterminate {
+            None
+        } else {
+            percent
+        },
+        label,
+        detail: None,
+        eta: None,
+    })
+}
+
+/// Parses:
+/// - AOSP Soong: `[ 42% 18423/43820 2m31s remaining] //frameworks/base:...`
+/// - CMake: `[ 42%] Building CXX object foo.cpp.o`
+/// - Ninja: `[120/400] Compiling foo.c`
+fn parse_soong_or_cmake_or_ninja(line: &str) -> Option<ParsedProgress> {
+    let rest = line.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let header = rest[..close].trim();
+    let tail = rest[close + 1..].trim();
+    let label = (!tail.is_empty()).then(|| tail.chars().take(120).collect::<String>());
+
+    let tokens: Vec<&str> = header.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Case 1: `[ 42% 18423/43820 ...]` or `[ 42%]`
+    if let Some(pct_str) = tokens[0].strip_suffix('%') {
+        if let Ok(pct) = pct_str.parse::<u8>() {
+            let mut detail = None;
+            let mut eta = None;
+            for (idx, tok) in tokens.iter().enumerate().skip(1) {
+                if tok.contains('/') && tok.split('/').all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+                    detail = Some((*tok).to_string());
+                } else if tokens.get(idx + 1).copied() == Some("remaining") {
+                    eta = parse_compact_duration(tok);
+                }
+            }
+            return Some(ParsedProgress {
+                state: ProgressState::Running,
+                percent: Some(pct.min(100)),
+                label,
+                detail,
+                eta,
+            });
+        }
+    }
+
+    // Case 2: Ninja `[120/400] ...`
+    if tokens.len() == 1 {
+        if let Some((done_s, total_s)) = tokens[0].split_once('/') {
+            if let (Ok(done), Ok(total)) = (done_s.parse::<u64>(), total_s.parse::<u64>()) {
+                if total > 0 && done <= total {
+                    let pct = ((done * 100) / total).min(100) as u8;
+                    return Some(ParsedProgress {
+                        state: ProgressState::Running,
+                        percent: Some(pct),
+                        label,
+                        detail: Some(tokens[0].to_string()),
+                        eta: None,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses `git clone` / `git fetch` progress lines like `Receiving objects:  42% (123/290)`.
+fn parse_git_progress(line: &str) -> Option<ParsedProgress> {
+    let (prefix, rest) = line.split_once(':')?;
+    let p_lower = prefix.trim().to_ascii_lowercase();
+    let known = p_lower.starts_with("receiving objects")
+        || p_lower.starts_with("resolving deltas")
+        || p_lower.starts_with("compressing objects")
+        || p_lower.starts_with("writing objects")
+        || p_lower.starts_with("updating files")
+        || p_lower.starts_with("checking out files");
+    if !known {
+        return None;
+    }
+    let pct_tok = rest.split_whitespace().next()?;
+    let pct: u8 = pct_tok.strip_suffix('%')?.parse().ok()?;
+    Some(ParsedProgress {
+        state: ProgressState::Running,
+        percent: Some(pct.min(100)),
+        label: Some(prefix.trim().to_string()),
+        detail: Some(rest.trim().to_string()),
+        eta: None,
+    })
+}
+
+/// Parses `aria2c` lines: `[#abc123 1.2GiB/3.0GiB(40%) CN:4 DL:45MiB ETA:40s]`
+fn parse_aria2c(line: &str) -> Option<ParsedProgress> {
+    if !line.starts_with("[#") {
+        return None;
+    }
+    let open = line.find('(')?;
+    let close = line[open + 1..].find("%)")?;
+    let pct: u8 = line[open + 1..open + 1 + close].trim().parse().ok()?;
+    let eta = line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("ETA:").map(|v| v.trim_end_matches(']')))
+        .and_then(parse_compact_duration);
+    let speed = line
+        .split_whitespace()
+        .find(|tok| tok.starts_with("DL:"))
+        .map(|s| s.trim_end_matches(']').to_string());
+    Some(ParsedProgress {
+        state: ProgressState::Running,
+        percent: Some(pct.min(100)),
+        label: Some("Downloading".to_string()),
+        detail: speed,
+        eta,
+    })
+}
+
+/// Parses `wget` progress lines containing `42%[` or `42% [` and optional `eta 1m 20s`.
+fn parse_wget(line: &str) -> Option<ParsedProgress> {
+    if !line.contains("%[") && !line.contains("% [") {
+        return None;
+    }
+    let pct = line.split_whitespace().find_map(|tok| {
+        tok.strip_suffix('%')
+            .or_else(|| tok.split('%').next().filter(|_| tok.contains("%[")))
+            .and_then(|n| n.parse::<u8>().ok())
+    })?;
+    let eta = line
+        .to_ascii_lowercase()
+        .find("eta ")
+        .and_then(|idx| parse_compact_duration(line[idx + 4..].trim()));
+    Some(ParsedProgress {
+        state: ProgressState::Running,
+        percent: Some(pct.min(100)),
+        label: Some("Downloading".to_string()),
+        detail: None,
+        eta,
+    })
+}
+
+/// Parses `rsync --info=progress2`: `1,234,567  42%   12.34MB/s    0:01:20`
+fn parse_rsync(line: &str) -> Option<ParsedProgress> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let pct: u8 = tokens[1].strip_suffix('%')?.parse().ok()?;
+    if !tokens[2].ends_with("/s") {
+        return None;
+    }
+    let eta = parse_hms_duration(tokens[3]);
+    Some(ParsedProgress {
+        state: ProgressState::Running,
+        percent: Some(pct.min(100)),
+        label: Some("Syncing".to_string()),
+        detail: Some(tokens[2].to_string()),
+        eta,
+    })
+}
+
+/// Parses `curl -#` (`##### 42.5%`) or standard `curl` transfer meter rows.
+fn parse_curl_bar(line: &str) -> Option<ParsedProgress> {
+    if line.starts_with('#') {
+        let pct_str = line.split_whitespace().last()?.strip_suffix('%')?;
+        let pct = pct_str.parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u8;
+        return Some(ParsedProgress {
+            state: ProgressState::Running,
+            percent: Some(pct),
+            label: Some("Downloading".to_string()),
+            detail: None,
+            eta: None,
+        });
+    }
+    // Standard curl meter: ` 42 100M   42 42.0M    0     0  12.5M      0  0:00:08  0:00:03  0:00:05 12.5M`
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() >= 12 {
+        let pct: u8 = tokens[0].parse().ok()?;
+        if pct <= 100 && tokens[8].contains(':') && tokens[10].contains(':') {
+            let eta = parse_hms_duration(tokens[10]);
+            return Some(ParsedProgress {
+                state: ProgressState::Running,
+                percent: Some(pct),
+                label: Some("Downloading".to_string()),
+                detail: Some(format!("{}/s", tokens[11])),
+                eta,
+            });
+        }
+    }
+    None
+}
+
+/// Parses compact durations like `2m31s`, `1h 04m`, `45s`, `1m 20s`.
+pub fn parse_compact_duration(raw: &str) -> Option<Duration> {
+    let mut total_secs: u64 = 0;
+    let mut num = String::new();
+    let mut found = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            continue;
+        } else {
+            let value: u64 = num.parse().ok()?;
+            num.clear();
+            match ch.to_ascii_lowercase() {
+                'h' => {
+                    total_secs += value * 3600;
+                    found = true;
+                }
+                'm' => {
+                    total_secs += value * 60;
+                    found = true;
+                }
+                's' => {
+                    total_secs += value;
+                    found = true;
+                }
+                _ => break,
+            }
+        }
+    }
+    found.then(|| Duration::from_secs(total_secs))
+}
+
+fn parse_hms_duration(raw: &str) -> Option<Duration> {
+    if raw.contains("--") {
+        return None;
+    }
+    let parts: Vec<u64> = raw
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [h, m, s] => Some(Duration::from_secs(h * 3600 + m * 60 + s)),
+        [m, s] => Some(Duration::from_secs(m * 60 + s)),
+        _ => None,
+    }
+}
+
+fn strip_ansi_sgr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_android_soong_ninja_and_cmake() {
+        let soong = parse_progress_line("[ 42% 18423/43820 2m31s remaining] //frameworks/base:core")
+            .unwrap();
+        assert_eq!(soong.percent, Some(42));
+        assert_eq!(soong.detail.as_deref(), Some("18423/43820"));
+        assert_eq!(soong.eta, Some(Duration::from_secs(151)));
+        assert_eq!(soong.label.as_deref(), Some("//frameworks/base:core"));
+
+        let ninja = parse_progress_line("[120/400] Compiling super.c").unwrap();
+        assert_eq!(ninja.percent, Some(30));
+        assert_eq!(ninja.label.as_deref(), Some("Compiling super.c"));
+
+        let cmake = parse_progress_line("[ 75%] Linking CXX executable oneios-tool").unwrap();
+        assert_eq!(cmake.percent, Some(75));
+        assert_eq!(cmake.label.as_deref(), Some("Linking CXX executable oneios-tool"));
+    }
+
+    #[test]
+    fn parses_downloads_and_git_clone() {
+        let git = parse_progress_line("Receiving objects:  64% (192/300), 12.4 MiB | 8.2 MiB/s")
+            .unwrap();
+        assert_eq!(git.percent, Some(64));
+        assert_eq!(git.label.as_deref(), Some("Receiving objects"));
+
+        let wget = parse_progress_line("firmware.zip  55%[======>   ] 412.5M 22.1MB/s eta 1m 20s")
+            .unwrap();
+        assert_eq!(wget.percent, Some(55));
+        assert_eq!(wget.eta, Some(Duration::from_secs(80)));
+
+        let curl = parse_progress_line("##################### 42.5%").unwrap();
+        assert_eq!(curl.percent, Some(43));
+
+        let curl_meter = parse_progress_line(
+            " 42 100M   42 42.0M    0     0  12.5M      0  0:00:08  0:00:03  0:00:05 12.5M",
+        )
+        .unwrap();
+        assert_eq!(curl_meter.percent, Some(42));
+        assert_eq!(curl_meter.eta, Some(Duration::from_secs(5)));
+
+        let aria = parse_progress_line("[#abc123 1.2GiB/3.0GiB(40%) CN:4 DL:45MiB ETA:40s]")
+            .unwrap();
+        assert_eq!(aria.percent, Some(40));
+        assert_eq!(aria.eta, Some(Duration::from_secs(40)));
+
+        let rsync = parse_progress_line("1,234,567  80%   12.34MB/s    0:01:20").unwrap();
+        assert_eq!(rsync.percent, Some(80));
+        assert_eq!(rsync.eta, Some(Duration::from_secs(80)));
+    }
+
+    #[test]
+    fn parses_osc94() {
+        let p = parse_progress_line("\x1b]9;4;1;88;Signing APK\x07").unwrap();
+        assert_eq!(p.state, ProgressState::Running);
+        assert_eq!(p.percent, Some(88));
+        assert_eq!(p.label.as_deref(), Some("Signing APK"));
+    }
+}
