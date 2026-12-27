@@ -1,24 +1,36 @@
-//! Zero-dependency progress and ETA reporter for AK Code, T3 Code, Ghostty, and OSC 9;4 terminals.
+//! Zero-dependency progress, multi-lane ETA, and process-tree resource telemetry reporter
+//! for AK Code, T3 Code, Ghostty, and OSC 9;4 terminals.
 
+pub mod build;
 pub mod eta;
 pub mod http;
 pub mod osc;
 pub mod parser;
+#[cfg(feature = "resources")]
+pub mod resources;
 pub mod stages;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub use eta::{format_eta, EtaEstimator};
-pub use http::ProgressPayload;
-pub use osc::{format_osc94, sanitize_osc_text, ProgressState};
+pub use build::{BuildReporter, LaneHandle, LaneUpsertReporter};
+#[cfg(feature = "indicatif")]
+pub use build::{IndicatifLaneBridge, IndicatifMultiBridge};
+pub use eta::{format_eta, EtaEstimator, RateEstimator};
+pub use http::{BuildPayload, EnvConfig, LanePayload, ProgressPayload, SingleLanePayload};
+pub use osc::{format_osc94, sanitize_osc_text, BuildState, ProgressState};
 pub use parser::{parse_compact_duration, parse_progress_line, ParsedProgress};
+#[cfg(feature = "resources")]
+pub use resources::{ProcessTreeSampler, ResourceMetrics};
 pub use stages::StageProgress;
+
+/// Backwards-compatible alias for the v0.1 single-task [`Progress`] reporter.
+pub type ProgressReporter = Progress;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Controls how [`Progress`] emits updates.
+/// Controls how [`Progress`] and [`BuildReporter`] emit updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
     /// Emit OSC 9;4 to stderr and also POST to `T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` if set.
@@ -31,7 +43,7 @@ pub enum TransportMode {
     Off,
 }
 
-/// Live progress and ETA handle with automatic RAII cleanup on [`Drop`].
+/// Live progress and ETA handle with automatic RAII cleanup on [`Drop`] (v0.1 single-task API).
 pub struct Progress {
     id: String,
     label: String,

@@ -14,9 +14,9 @@ pub struct StageProgress {
 
 impl StageProgress {
     /// Creates a multi-stage reporter with named stages (equal weight by default).
-    pub fn new<S: Into<String>>(title: impl Into<String>, stages: &[S]) -> Self
+    pub fn new<S>(title: impl Into<String>, stages: &[S]) -> Self
     where
-        S: Clone,
+        S: Into<String> + Clone,
     {
         let title_str = title.into();
         let stage_list: Vec<String> = stages.iter().cloned().map(Into::into).collect();

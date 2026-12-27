@@ -1,0 +1,1390 @@
+//! Multi-build & multi-lane progress reporter with per-lane EWMA ETAs, aggregate rollups,
+//! single-lane subprocess upserts, and cross-platform process-tree resource telemetry.
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::eta::{EtaEstimator, RateEstimator};
+use crate::http::{
+    BuildPayload, EnvConfig, HttpReporter, HttpTarget, LanePayload, SingleLanePayload,
+};
+use crate::osc::{format_osc94, BuildState};
+use crate::parser::parse_progress_line;
+#[cfg(feature = "resources")]
+use crate::resources::{ProcessTreeSampler, ResourceMetrics};
+use crate::TransportMode;
+
+const OSC_MIN_INTERVAL: Duration = Duration::from_millis(120);
+
+struct LaneState {
+    id: String,
+    label: String,
+    detail: Option<String>,
+    percent: Option<f64>,
+    state: BuildState,
+    current: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+    rate: Option<f64>,
+    rate_unit: Option<String>,
+    eta_seconds: Option<u64>,
+    explicit_eta: Option<Duration>,
+    pid: Option<u32>,
+    #[cfg(feature = "resources")]
+    resources: Option<ResourceMetrics>,
+    eta_estimator: EtaEstimator,
+    rate_estimator: RateEstimator,
+}
+
+impl LaneState {
+    fn new(id: String, label: String) -> Self {
+        Self {
+            id,
+            label,
+            detail: None,
+            percent: None,
+            state: BuildState::Normal,
+            current: None,
+            total: None,
+            unit: None,
+            rate: None,
+            rate_unit: None,
+            eta_seconds: None,
+            explicit_eta: None,
+            pid: None,
+            #[cfg(feature = "resources")]
+            resources: None,
+            eta_estimator: EtaEstimator::new(),
+            rate_estimator: RateEstimator::new(),
+        }
+    }
+
+    fn to_payload(&self, now: Instant) -> LanePayload {
+        let eta = if self.state.is_terminal() {
+            Some(0)
+        } else {
+            self.explicit_eta
+                .map(|d| d.as_secs())
+                .or(self.eta_seconds)
+                .or_else(|| self.eta_estimator.estimate_at(now).map(|d| d.as_secs()))
+        };
+        LanePayload {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            detail: self.detail.clone(),
+            percent: self.percent,
+            state: self.state,
+            current: self.current,
+            total: self.total,
+            unit: self.unit.clone(),
+            rate: self.rate,
+            rate_unit: self.rate_unit.clone(),
+            eta_seconds: eta,
+            pid: self.pid,
+            #[cfg(feature = "resources")]
+            resources: self.resources.clone(),
+        }
+    }
+}
+
+struct BuildStateInner {
+    id: String,
+    group_id: Option<String>,
+    label: String,
+    explicit_detail: Option<String>,
+    explicit_state: Option<BuildState>,
+    pid: Option<u32>,
+    thread_id: Option<String>,
+    terminal_id: Option<String>,
+    transport: TransportMode,
+    lane_order: Vec<String>,
+    lanes: HashMap<String, LaneState>,
+    #[cfg(feature = "resources")]
+    build_resources: Option<ResourceMetrics>,
+    #[cfg(feature = "resources")]
+    peak_memory_bytes: u64,
+    last_osc_emit: Option<Instant>,
+    last_osc_percent: Option<u8>,
+    finished: bool,
+}
+
+impl BuildStateInner {
+    fn snapshot(&self, now: Instant) -> BuildPayload {
+        let mut lane_payloads = Vec::with_capacity(self.lane_order.len());
+        for id in &self.lane_order {
+            if let Some(lane) = self.lanes.get(id) {
+                lane_payloads.push(lane.to_payload(now));
+            }
+        }
+
+        let rollup = rollup_progress(&lane_payloads);
+        let agg_state = self
+            .explicit_state
+            .unwrap_or_else(|| rollup_state(&lane_payloads));
+        let agg_eta = if agg_state.is_terminal() {
+            Some(0)
+        } else {
+            rollup_eta(&lane_payloads)
+        };
+        let detail = self
+            .explicit_detail
+            .clone()
+            .or_else(|| rollup_detail(&lane_payloads));
+
+        BuildPayload {
+            id: self.id.clone(),
+            group_id: self.group_id.clone(),
+            label: self.label.clone(),
+            detail,
+            percent: rollup.percent,
+            state: agg_state,
+            current: rollup.current,
+            total: rollup.total,
+            unit: rollup.unit,
+            rate: rollup.rate,
+            rate_unit: rollup.rate_unit,
+            eta_seconds: agg_eta,
+            pid: self.pid,
+            thread_id: self.thread_id.clone(),
+            terminal_id: self.terminal_id.clone(),
+            #[cfg(feature = "resources")]
+            resources: self.build_resources.clone(),
+            lanes: lane_payloads,
+        }
+    }
+}
+
+struct SamplerStop {
+    stopped: AtomicBool,
+    mutex: Mutex<()>,
+    cv: Condvar,
+}
+
+impl SamplerStop {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            mutex: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _g = self.mutex.lock();
+        self.cv.notify_all();
+    }
+}
+
+struct BuildInner {
+    state: Mutex<BuildStateInner>,
+    http: Mutex<Option<HttpReporter>>,
+    sampler_stop: Arc<SamplerStop>,
+    sampler_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BuildInner {
+    fn emit(&self, immediate: bool) {
+        let (payload, transport, should_osc) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.transport == TransportMode::Off {
+                return;
+            }
+            let now = Instant::now();
+            let payload = st.snapshot(now);
+            let osc_pct = payload.percent.map(|p| p.round().clamp(0.0, 100.0) as u8);
+            let should_osc = if matches!(st.transport, TransportMode::Auto | TransportMode::OscOnly)
+            {
+                let pct_same = st.last_osc_percent == osc_pct;
+                let too_soon = st
+                    .last_osc_emit
+                    .map(|t| now.saturating_duration_since(t) < OSC_MIN_INTERVAL)
+                    .unwrap_or(false);
+                if immediate || !pct_same || !too_soon {
+                    st.last_osc_emit = Some(now);
+                    st.last_osc_percent = osc_pct;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (payload, st.transport, should_osc)
+        };
+
+        if should_osc {
+            let osc_state = payload.state.to_osc_state();
+            let osc_pct = payload.percent.map(|p| p.round().clamp(0.0, 100.0) as u8);
+            let seq = format_osc94(osc_state, osc_pct, Some(&payload.label));
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(seq.as_bytes());
+            let _ = stderr.flush();
+        }
+
+        if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
+            if let Ok(guard) = self.http.lock() {
+                if let Some(http) = guard.as_ref() {
+                    http.send_json(payload.to_json(), immediate);
+                }
+            }
+        }
+    }
+
+    fn finalize(&self, final_state: BuildState, reason: Option<String>) {
+        self.sampler_stop.signal();
+        if let Ok(mut handle) = self.sampler_thread.lock() {
+            if let Some(h) = handle.take() {
+                let _ = h.join();
+            }
+        }
+
+        let (payload, transport) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.finished || st.transport == TransportMode::Off {
+                return;
+            }
+            st.finished = true;
+            st.explicit_state = Some(final_state);
+            if let Some(r) = reason {
+                st.explicit_detail = Some(r);
+            }
+            for lane in st.lanes.values_mut() {
+                if !lane.state.is_terminal() {
+                    lane.state = final_state;
+                    if final_state == BuildState::Completed {
+                        lane.percent = Some(100.0);
+                        lane.eta_seconds = Some(0);
+                    }
+                }
+            }
+            let payload = st.snapshot(Instant::now());
+            (payload, st.transport)
+        };
+
+        if matches!(transport, TransportMode::Auto | TransportMode::OscOnly) {
+            let osc_state = payload.state.to_osc_state();
+            let osc_pct = payload.percent.map(|p| p.round().clamp(0.0, 100.0) as u8);
+            let seq = format_osc94(osc_state, osc_pct, Some(&payload.label));
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(seq.as_bytes());
+            let _ = stderr.flush();
+        }
+
+        if let Ok(mut guard) = self.http.lock() {
+            if let Some(mut http) = guard.take() {
+                http.finish_json(Some(payload.to_json()));
+            }
+        }
+    }
+}
+
+impl Drop for BuildInner {
+    fn drop(&mut self) {
+        self.finalize(BuildState::Completed, None);
+    }
+}
+
+/// Thread-safe, cloneable reporter for a multi-lane build (AK Code v2 + OSC 9;4 fallback).
+#[derive(Clone)]
+pub struct BuildReporter {
+    inner: Arc<BuildInner>,
+}
+
+impl BuildReporter {
+    /// Creates a new multi-lane build reporter.
+    ///
+    /// Automatically detects `AKCODE_PROGRESS`, `T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`,
+    /// `T3CODE_PROGRESS_TOKEN` / `AKCODE_PROGRESS_TOKEN`, `T3CODE_THREAD_ID`, `T3CODE_TERMINAL_ID`,
+    /// `AKCODE_PROGRESS_BUILD_ID`, and `AKCODE_PROGRESS_GROUP_ID`.
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        let env = EnvConfig::from_env();
+        let raw_id = id.into();
+        let resolved_id = if raw_id.trim().is_empty() {
+            env.build_id
+                .clone()
+                .unwrap_or_else(|| format!("build-{}", std::process::id()))
+        } else {
+            raw_id
+        };
+        let transport = if env.disabled {
+            TransportMode::Off
+        } else {
+            TransportMode::Auto
+        };
+        let http = if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
+            env.progress_url
+                .as_deref()
+                .and_then(|u| HttpTarget::parse_loopback(u, env.progress_token.clone()))
+                .map(HttpReporter::spawn_v2)
+        } else {
+            None
+        };
+
+        let inner = BuildInner {
+            state: Mutex::new(BuildStateInner {
+                id: resolved_id,
+                group_id: env.group_id,
+                label: label.into(),
+                explicit_detail: None,
+                explicit_state: None,
+                pid: Some(std::process::id()),
+                thread_id: env.thread_id,
+                terminal_id: env.terminal_id,
+                transport,
+                lane_order: Vec::new(),
+                lanes: HashMap::new(),
+                #[cfg(feature = "resources")]
+                build_resources: None,
+                #[cfg(feature = "resources")]
+                peak_memory_bytes: 0,
+                last_osc_emit: None,
+                last_osc_percent: None,
+                finished: false,
+            }),
+            http: Mutex::new(http),
+            sampler_stop: Arc::new(SamplerStop::new()),
+            sampler_thread: Mutex::new(None),
+        };
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Sets a logical build group identifier (e.g. `"android-rom"` or `"oneios-release"`).
+    pub fn group_id(self, group_id: impl Into<String>) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            let g = group_id.into();
+            st.group_id = if g.trim().is_empty() { None } else { Some(g) };
+        }
+        self
+    }
+
+    /// Sets the root process ID associated with this build (defaults to `std::process::id()`).
+    pub fn pid(self, pid: u32) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.pid = Some(pid);
+        }
+        self
+    }
+
+    /// Overrides the transport mode (`Auto`, `OscOnly`, `HttpOnly`, or `Off`).
+    pub fn with_transport(self, mode: TransportMode) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.transport = mode;
+        }
+        if matches!(mode, TransportMode::Off | TransportMode::OscOnly) {
+            if let Ok(mut http) = self.inner.http.lock() {
+                *http = None;
+            }
+        }
+        self
+    }
+
+    /// Overrides the loopback HTTP endpoint explicitly (useful for tests or custom runners).
+    pub fn with_http_url(self, url: &str, token: Option<String>) -> Self {
+        let reporter = HttpTarget::parse_loopback(url, token).map(HttpReporter::spawn_v2);
+        if let Ok(mut http) = self.inner.http.lock() {
+            *http = reporter;
+        }
+        self
+    }
+
+    /// Enables periodic cross-platform process-tree resource sampling (CPU %, RAM, Peak RAM,
+    /// Disk I/O, process & thread counts) on a lightweight background thread.
+    #[cfg(feature = "resources")]
+    pub fn with_resource_sampling(self, interval: Duration) -> Self {
+        let interval = interval.max(Duration::from_millis(250));
+        let weak = Arc::downgrade(&self.inner);
+        let stop = Arc::clone(&self.inner.sampler_stop);
+        let handle = std::thread::Builder::new()
+            .name("akcode-progress-resources".into())
+            .spawn(move || {
+                let mut build_sampler = ProcessTreeSampler::new();
+                let mut lane_samplers: HashMap<String, ProcessTreeSampler> = HashMap::new();
+                while !stop.stopped.load(Ordering::SeqCst) {
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    sample_build_resources(&inner, &mut build_sampler, &mut lane_samplers);
+                    inner.emit(false);
+                    drop(inner);
+
+                    let guard = stop.mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop.stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = stop.cv.wait_timeout(guard, interval);
+                }
+            })
+            .ok();
+        if let Ok(mut slot) = self.inner.sampler_thread.lock() {
+            *slot = handle;
+        }
+        self
+    }
+
+    /// Creates (or retrieves) a parallel lane handle belonging to this build.
+    pub fn lane(&self, lane_id: impl Into<String>, label: impl Into<String>) -> LaneHandle {
+        let id = lane_id.into();
+        let label = label.into();
+        let inserted = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = st.lanes.get_mut(&id) {
+                existing.label = label;
+                false
+            } else {
+                st.lane_order.push(id.clone());
+                st.lanes
+                    .insert(id.clone(), LaneState::new(id.clone(), label));
+                true
+            }
+        };
+        if inserted {
+            self.inner.emit(false);
+        }
+        LaneHandle {
+            inner: Arc::clone(&self.inner),
+            lane_id: id,
+        }
+    }
+
+    /// Sets an explicit build-level detail string (overrides the auto-generated lane summary).
+    pub fn set_detail(&self, detail: impl Into<String>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            let d = detail.into();
+            st.explicit_detail = if d.trim().is_empty() { None } else { Some(d) };
+        }
+        self.inner.emit(false);
+    }
+
+    /// Sets an explicit build-level state override.
+    pub fn set_state(&self, state: BuildState) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.explicit_state = Some(state);
+        }
+        self.inner.emit(true);
+    }
+
+    /// Returns a point-in-time snapshot of the full AK Code v2 [`BuildPayload`].
+    pub fn snapshot(&self) -> BuildPayload {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.snapshot(Instant::now())
+    }
+
+    /// Triggers an immediate resource sample synchronously (useful in tests or before shutdown).
+    #[cfg(feature = "resources")]
+    pub fn sample_resources_now(&self) {
+        let mut build_sampler = ProcessTreeSampler::new();
+        let mut lane_samplers = HashMap::new();
+        sample_build_resources(&self.inner, &mut build_sampler, &mut lane_samplers);
+    }
+
+    /// Marks the entire build completed and flushes the final update immediately.
+    pub fn finish(&self) {
+        self.inner.finalize(BuildState::Completed, None);
+    }
+
+    /// Marks the entire build failed with `reason` and flushes immediately.
+    pub fn fail(&self, reason: impl Into<String>) {
+        self.inner.finalize(BuildState::Error, Some(reason.into()));
+    }
+}
+
+/// Thread-safe handle to a single parallel lane inside a [`BuildReporter`].
+#[derive(Clone)]
+pub struct LaneHandle {
+    inner: Arc<BuildInner>,
+    lane_id: String,
+}
+
+impl LaneHandle {
+    /// Updates absolute count progress (`current / total`), auto-computing percentage,
+    /// EWMA throughput (`rate` in `{unit}/s`), and EWMA `eta_seconds`.
+    pub fn set_progress(&self, current: u64, total: u64, unit: impl Into<String>) {
+        self.set_progress_at(current, total, unit, Instant::now());
+    }
+
+    /// Deterministic timestamp variant of [`LaneHandle::set_progress`] (ideal for unit tests).
+    pub fn set_progress_at(&self, current: u64, total: u64, unit: impl Into<String>, now: Instant) {
+        let unit_str = unit.into();
+        let state_changed = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            let prev_state = lane.state;
+            lane.current = Some(current);
+            lane.total = Some(total);
+            if !unit_str.trim().is_empty() {
+                lane.rate_unit = Some(format!("{unit_str}/s"));
+                lane.unit = Some(unit_str);
+            }
+            if total > 0 {
+                let pct = ((current.min(total) as f64) / (total as f64)) * 100.0;
+                lane.percent = Some(round1(pct));
+                let _ = lane.eta_estimator.update_at(pct, now);
+            }
+            let (rate, eta) = lane.rate_estimator.update_at(current, total, now);
+            lane.rate = rate.map(round1);
+            if let Some(d) = eta {
+                lane.eta_seconds = Some(d.as_secs());
+            } else if let Some(d) = lane.eta_estimator.estimate_at(now) {
+                lane.eta_seconds = Some(d.as_secs());
+            }
+            lane.state = BuildState::Normal;
+            prev_state != lane.state
+        };
+        self.inner.emit(state_changed);
+    }
+
+    /// Sets lane completion percentage directly (`0.0..=100.0`) and updates EWMA ETA.
+    pub fn set_percent(&self, percent: f64) {
+        self.set_percent_at(percent, Instant::now());
+    }
+
+    /// Deterministic timestamp variant of [`LaneHandle::set_percent`].
+    pub fn set_percent_at(&self, percent: f64, now: Instant) {
+        let clamped = if percent.is_finite() {
+            percent.clamp(0.0, 100.0)
+        } else {
+            return;
+        };
+        let state_changed = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            let prev_state = lane.state;
+            lane.percent = Some(round1(clamped));
+            if let Some(d) = lane.eta_estimator.update_at(clamped, now) {
+                lane.eta_seconds = Some(d.as_secs());
+            }
+            lane.state = BuildState::Normal;
+            prev_state != lane.state
+        };
+        self.inner.emit(state_changed);
+    }
+
+    /// Updates secondary detail text for this lane (e.g. current compiler target or file).
+    pub fn set_detail(&self, detail: impl Into<String>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                let d = detail.into();
+                lane.detail = if d.trim().is_empty() { None } else { Some(d) };
+            }
+        }
+        self.inner.emit(false);
+    }
+
+    /// Associates a child process ID with this lane for per-lane resource telemetry.
+    pub fn set_pid(&self, pid: u32) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.pid = Some(pid);
+            }
+        }
+        self.inner.emit(false);
+    }
+
+    /// Explicitly sets the lane's [`BuildState`] and flushes immediately on transitions.
+    pub fn set_state(&self, state: BuildState) {
+        let changed = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            let prev = lane.state;
+            lane.state = state;
+            if state == BuildState::Completed {
+                lane.percent = Some(100.0);
+                lane.eta_seconds = Some(0);
+            }
+            prev != state
+        };
+        self.inner.emit(changed);
+    }
+
+    /// Sets an explicit ETA override for this lane.
+    pub fn set_eta(&self, eta: Duration) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.explicit_eta = Some(eta);
+                lane.eta_seconds = Some(eta.as_secs());
+            }
+        }
+        self.inner.emit(false);
+    }
+
+    /// Parses one line of subprocess output (`curl`, `git`, `ninja`, `cmake`, Soong, OSC 9;4)
+    /// and applies any extracted progress, detail, or ETA to this lane.
+    pub fn feed_line(&self, line: &str) -> bool {
+        let Some(parsed) = parse_progress_line(line) else {
+            return false;
+        };
+        let now = Instant::now();
+        let state_changed = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return false;
+            };
+            let prev = lane.state;
+            if let Some(detail) = parsed.detail.or(parsed.label) {
+                lane.detail = Some(detail);
+            }
+            if let Some(eta) = parsed.eta {
+                lane.explicit_eta = Some(eta);
+                lane.eta_seconds = Some(eta.as_secs());
+            }
+            lane.state = parsed.state.to_build_state();
+            if let Some(pct) = parsed.percent {
+                let f = pct as f64;
+                lane.percent = Some(f);
+                if let Some(d) = lane.eta_estimator.update_at(f, now) {
+                    if lane.explicit_eta.is_none() {
+                        lane.eta_seconds = Some(d.as_secs());
+                    }
+                }
+            }
+            prev != lane.state
+        };
+        self.inner.emit(state_changed);
+        true
+    }
+
+    /// Marks this lane completed (`100%`, `state = "completed"`) and flushes immediately.
+    pub fn finish(&self) {
+        self.set_state(BuildState::Completed);
+    }
+
+    /// Marks this lane failed with `reason` (`state = "error"`) and flushes immediately.
+    pub fn fail(&self, reason: impl Into<String>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.detail = Some(reason.into());
+                lane.state = BuildState::Error;
+            }
+        }
+        self.inner.emit(true);
+    }
+
+    /// Marks this lane paused (`state = "paused"`) and flushes immediately.
+    pub fn pause(&self) {
+        self.set_state(BuildState::Paused);
+    }
+
+    /// Returns a point-in-time snapshot of this lane's [`LanePayload`].
+    pub fn snapshot(&self) -> Option<LanePayload> {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.lanes
+            .get(&self.lane_id)
+            .map(|l| l.to_payload(Instant::now()))
+    }
+}
+
+/// Independent single-lane upsert reporter for child worker processes posting to a shared build `id`.
+///
+/// Emits top-level `laneId` + `laneLabel` payloads so AK Code merges sibling worker lanes safely.
+pub struct LaneUpsertReporter {
+    build_id: String,
+    group_id: Option<String>,
+    build_label: String,
+    lane_id: String,
+    lane_label: String,
+    detail: Option<String>,
+    percent: Option<f64>,
+    state: BuildState,
+    current: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+    rate: Option<f64>,
+    rate_unit: Option<String>,
+    eta_seconds: Option<u64>,
+    pid: Option<u32>,
+    thread_id: Option<String>,
+    terminal_id: Option<String>,
+    transport: TransportMode,
+    http: Option<HttpReporter>,
+    eta_estimator: EtaEstimator,
+    rate_estimator: RateEstimator,
+    #[cfg(feature = "resources")]
+    sampler: ProcessTreeSampler,
+    #[cfg(feature = "resources")]
+    resources: Option<ResourceMetrics>,
+    finished: bool,
+}
+
+impl LaneUpsertReporter {
+    /// Creates a new single-lane upsert reporter targeting `build_id`.
+    pub fn new(
+        build_id: impl Into<String>,
+        build_label: impl Into<String>,
+        lane_id: impl Into<String>,
+        lane_label: impl Into<String>,
+    ) -> Self {
+        let env = EnvConfig::from_env();
+        let raw_id = build_id.into();
+        let resolved_id = if raw_id.trim().is_empty() {
+            env.build_id
+                .clone()
+                .unwrap_or_else(|| format!("build-{}", std::process::id()))
+        } else {
+            raw_id
+        };
+        let transport = if env.disabled {
+            TransportMode::Off
+        } else {
+            TransportMode::Auto
+        };
+        let http = if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
+            env.progress_url
+                .as_deref()
+                .and_then(|u| HttpTarget::parse_loopback(u, env.progress_token.clone()))
+                .map(HttpReporter::spawn_v2)
+        } else {
+            None
+        };
+        Self {
+            build_id: resolved_id,
+            group_id: env.group_id,
+            build_label: build_label.into(),
+            lane_id: lane_id.into(),
+            lane_label: lane_label.into(),
+            detail: None,
+            percent: None,
+            state: BuildState::Normal,
+            current: None,
+            total: None,
+            unit: None,
+            rate: None,
+            rate_unit: None,
+            eta_seconds: None,
+            pid: Some(std::process::id()),
+            thread_id: env.thread_id,
+            terminal_id: env.terminal_id,
+            transport,
+            http,
+            eta_estimator: EtaEstimator::new(),
+            rate_estimator: RateEstimator::new(),
+            #[cfg(feature = "resources")]
+            sampler: ProcessTreeSampler::new(),
+            #[cfg(feature = "resources")]
+            resources: None,
+            finished: false,
+        }
+    }
+
+    pub fn group_id(mut self, group_id: impl Into<String>) -> Self {
+        let g = group_id.into();
+        self.group_id = if g.trim().is_empty() { None } else { Some(g) };
+        self
+    }
+
+    pub fn pid(mut self, pid: u32) -> Self {
+        self.pid = Some(pid);
+        self
+    }
+
+    pub fn with_transport(mut self, mode: TransportMode) -> Self {
+        self.transport = mode;
+        if matches!(mode, TransportMode::Off | TransportMode::OscOnly) {
+            self.http = None;
+        }
+        self
+    }
+
+    pub fn with_http_url(mut self, url: &str, token: Option<String>) -> Self {
+        self.http = HttpTarget::parse_loopback(url, token).map(HttpReporter::spawn_v2);
+        self
+    }
+
+    pub fn set_detail(&mut self, detail: impl Into<String>) {
+        let d = detail.into();
+        self.detail = if d.trim().is_empty() { None } else { Some(d) };
+        self.emit(false);
+    }
+
+    pub fn set_progress(&mut self, current: u64, total: u64, unit: impl Into<String>) {
+        let now = Instant::now();
+        let u = unit.into();
+        self.current = Some(current);
+        self.total = Some(total);
+        if !u.trim().is_empty() {
+            self.rate_unit = Some(format!("{u}/s"));
+            self.unit = Some(u);
+        }
+        if total > 0 {
+            let pct = ((current.min(total) as f64) / (total as f64)) * 100.0;
+            self.percent = Some(round1(pct));
+            let _ = self.eta_estimator.update_at(pct, now);
+        }
+        let (rate, eta) = self.rate_estimator.update_at(current, total, now);
+        self.rate = rate.map(round1);
+        self.eta_seconds = eta
+            .or_else(|| self.eta_estimator.estimate_at(now))
+            .map(|d| d.as_secs());
+        self.state = BuildState::Normal;
+        self.emit(false);
+    }
+
+    #[cfg(feature = "resources")]
+    pub fn sample_resources(&mut self) {
+        if let Some(pid) = self.pid {
+            self.resources = self.sampler.sample_pid(pid);
+        }
+    }
+
+    pub fn snapshot(&self) -> SingleLanePayload {
+        SingleLanePayload {
+            id: self.build_id.clone(),
+            group_id: self.group_id.clone(),
+            label: self.build_label.clone(),
+            lane_id: self.lane_id.clone(),
+            lane_label: self.lane_label.clone(),
+            detail: self.detail.clone(),
+            percent: self.percent,
+            state: self.state,
+            current: self.current,
+            total: self.total,
+            unit: self.unit.clone(),
+            rate: self.rate,
+            rate_unit: self.rate_unit.clone(),
+            eta_seconds: self.eta_seconds,
+            pid: self.pid,
+            thread_id: self.thread_id.clone(),
+            terminal_id: self.terminal_id.clone(),
+            #[cfg(feature = "resources")]
+            resources: self.resources.clone(),
+        }
+    }
+
+    pub fn finish(mut self) {
+        self.state = BuildState::Completed;
+        self.percent = Some(100.0);
+        self.eta_seconds = Some(0);
+        self.finished = true;
+        let payload = self.snapshot();
+        if let Some(mut http) = self.http.take() {
+            http.finish_json(Some(payload.to_json()));
+        }
+    }
+
+    pub fn fail(mut self, reason: impl Into<String>) {
+        self.detail = Some(reason.into());
+        self.state = BuildState::Error;
+        self.finished = true;
+        let payload = self.snapshot();
+        if let Some(mut http) = self.http.take() {
+            http.finish_json(Some(payload.to_json()));
+        }
+    }
+
+    fn emit(&self, immediate: bool) {
+        if self.transport == TransportMode::Off {
+            return;
+        }
+        if matches!(
+            self.transport,
+            TransportMode::Auto | TransportMode::HttpOnly
+        ) {
+            if let Some(http) = &self.http {
+                http.send_json(self.snapshot().to_json(), immediate);
+            }
+        }
+    }
+}
+
+impl Drop for LaneUpsertReporter {
+    fn drop(&mut self) {
+        if self.finished || self.transport == TransportMode::Off {
+            return;
+        }
+        self.state = BuildState::Completed;
+        self.finished = true;
+        let payload = self.snapshot();
+        if let Some(mut http) = self.http.take() {
+            http.finish_json(Some(payload.to_json()));
+        }
+    }
+}
+
+#[cfg(feature = "resources")]
+fn sample_build_resources(
+    inner: &BuildInner,
+    build_sampler: &mut ProcessTreeSampler,
+    lane_samplers: &mut HashMap<String, ProcessTreeSampler>,
+) {
+    let (build_pid, lane_pids): (Option<u32>, Vec<(String, u32)>) = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let lp = st
+            .lane_order
+            .iter()
+            .filter_map(|id| {
+                st.lanes
+                    .get(id)
+                    .filter(|l| !l.state.is_terminal())
+                    .and_then(|l| l.pid.map(|p| (id.clone(), p)))
+            })
+            .collect();
+        (st.pid, lp)
+    };
+
+    let mut per_lane: Vec<(String, ResourceMetrics)> = Vec::new();
+    let mut active_roots: Vec<u32> = Vec::new();
+    for (id, pid) in &lane_pids {
+        active_roots.push(*pid);
+        let sampler = lane_samplers.entry(id.clone()).or_default();
+        if let Some(m) = sampler.sample_pid(*pid) {
+            per_lane.push((id.clone(), m));
+        }
+    }
+
+    let aggregate = if !active_roots.is_empty() {
+        build_sampler.sample_pids(&active_roots)
+    } else if let Some(pid) = build_pid {
+        build_sampler.sample_pid(pid)
+    } else {
+        None
+    };
+
+    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, m) in per_lane {
+        if let Some(lane) = st.lanes.get_mut(&id) {
+            lane.resources = Some(m);
+        }
+    }
+    if let Some(mut agg) = aggregate {
+        if agg.peak_memory_bytes > st.peak_memory_bytes {
+            st.peak_memory_bytes = agg.peak_memory_bytes;
+        } else {
+            agg.peak_memory_bytes = st.peak_memory_bytes;
+        }
+        st.build_resources = Some(agg);
+    }
+}
+
+/// Aggregate progress rollup computed across a build's lanes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RollupProgress {
+    pub percent: Option<f64>,
+    pub current: Option<u64>,
+    pub total: Option<u64>,
+    pub unit: Option<String>,
+    pub rate: Option<f64>,
+    pub rate_unit: Option<String>,
+}
+
+/// Computes aggregate progress across lanes.
+///
+/// - When all lanes with progress supply a positive `total`, weights percentage by `total`
+///   (`sum(current.min(total)) / sum(total) * 100.0`).
+/// - Otherwise computes the arithmetic mean of all lanes with a determinate `percent`.
+pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
+    if lanes.is_empty() {
+        return RollupProgress::default();
+    }
+
+    let mut weighted_current: u128 = 0;
+    let mut weighted_total: u128 = 0;
+    let mut weighted_count = 0usize;
+    let mut common_unit: Option<&str> = None;
+    let mut unit_consistent = true;
+    let mut total_rate: f64 = 0.0;
+    let mut has_rate = false;
+
+    for lane in lanes {
+        if let (Some(cur), Some(tot)) = (lane.current, lane.total) {
+            if tot > 0 {
+                let effective = if lane.state == BuildState::Completed {
+                    tot
+                } else {
+                    cur.min(tot)
+                };
+                weighted_current = weighted_current.saturating_add(effective as u128);
+                weighted_total = weighted_total.saturating_add(tot as u128);
+                weighted_count += 1;
+                if let Some(u) = lane.unit.as_deref() {
+                    match common_unit {
+                        None => common_unit = Some(u),
+                        Some(prev) if prev != u => unit_consistent = false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if lane.state.is_active() {
+            if let Some(r) = lane.rate.filter(|r| r.is_finite() && *r > 0.0) {
+                total_rate += r;
+                has_rate = true;
+            }
+        }
+    }
+
+    let pct_lanes: Vec<f64> = lanes
+        .iter()
+        .filter_map(|l| {
+            if l.state == BuildState::Completed {
+                Some(100.0)
+            } else {
+                l.percent.filter(|p| p.is_finite())
+            }
+        })
+        .collect();
+
+    let all_determinate_have_totals = weighted_count > 0 && weighted_count == lanes.len();
+    let percent = if all_determinate_have_totals && weighted_total > 0 {
+        Some(round1(
+            ((weighted_current as f64) / (weighted_total as f64)) * 100.0,
+        ))
+    } else if !pct_lanes.is_empty() {
+        let sum: f64 = pct_lanes.iter().sum();
+        Some(round1(sum / (pct_lanes.len() as f64)))
+    } else if weighted_total > 0 {
+        Some(round1(
+            ((weighted_current as f64) / (weighted_total as f64)) * 100.0,
+        ))
+    } else {
+        None
+    };
+
+    let (agg_cur, agg_tot, agg_unit, agg_rate, agg_rate_unit) =
+        if all_determinate_have_totals && unit_consistent {
+            let u = common_unit.map(str::to_string);
+            let ru = u.as_ref().map(|s| format!("{s}/s"));
+            (
+                u64::try_from(weighted_current).ok(),
+                u64::try_from(weighted_total).ok(),
+                u,
+                has_rate.then(|| round1(total_rate)),
+                has_rate.then_some(ru).flatten(),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+
+    RollupProgress {
+        percent,
+        current: agg_cur,
+        total: agg_tot,
+        unit: agg_unit,
+        rate: agg_rate,
+        rate_unit: agg_rate_unit,
+    }
+}
+
+/// Computes overall build [`BuildState`] from its lanes.
+pub fn rollup_state(lanes: &[LanePayload]) -> BuildState {
+    if lanes.is_empty() {
+        return BuildState::Normal;
+    }
+    if lanes.iter().any(|l| l.state == BuildState::Error) {
+        return BuildState::Error;
+    }
+    if lanes.iter().all(|l| l.state == BuildState::Completed) {
+        return BuildState::Completed;
+    }
+    if lanes.iter().any(|l| l.state == BuildState::Normal) {
+        return BuildState::Normal;
+    }
+    if lanes.iter().any(|l| l.state == BuildState::Indeterminate) {
+        return BuildState::Indeterminate;
+    }
+    if lanes.iter().any(|l| l.state == BuildState::Paused) {
+        return BuildState::Paused;
+    }
+    BuildState::Normal
+}
+
+/// Computes overall build ETA as the maximum ETA across all active (non-terminal) lanes.
+pub fn rollup_eta(lanes: &[LanePayload]) -> Option<u64> {
+    lanes
+        .iter()
+        .filter(|l| l.state.is_active())
+        .filter_map(|l| l.eta_seconds)
+        .max()
+}
+
+fn rollup_detail(lanes: &[LanePayload]) -> Option<String> {
+    if lanes.is_empty() {
+        return None;
+    }
+    let active = lanes.iter().filter(|l| l.state.is_active()).count();
+    let done = lanes
+        .iter()
+        .filter(|l| l.state == BuildState::Completed)
+        .count();
+    let failed = lanes
+        .iter()
+        .filter(|l| l.state == BuildState::Error)
+        .count();
+    if failed > 0 {
+        Some(format!(
+            "{failed} lane{} failed",
+            if failed == 1 { "" } else { "s" }
+        ))
+    } else if active == 0 && done == lanes.len() {
+        Some(format!("{done}/{} lanes complete", lanes.len()))
+    } else if done > 0 {
+        Some(format!("{active} active · {done}/{} done", lanes.len()))
+    } else {
+        Some(format!(
+            "{active} lane{} active",
+            if active == 1 { "" } else { "s" }
+        ))
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        (v * 10.0).round() / 10.0
+    }
+}
+
+/// Optional bridge mirroring an [`indicatif::MultiProgress`] and its bars into a [`BuildReporter`].
+#[cfg(feature = "indicatif")]
+pub struct IndicatifMultiBridge {
+    multi: indicatif::MultiProgress,
+    reporter: BuildReporter,
+}
+
+#[cfg(feature = "indicatif")]
+impl IndicatifMultiBridge {
+    /// Wraps an existing [`indicatif::MultiProgress`] with a [`BuildReporter`].
+    pub fn new(multi: indicatif::MultiProgress, reporter: BuildReporter) -> Self {
+        Self { multi, reporter }
+    }
+
+    /// Accesses the underlying [`indicatif::MultiProgress`].
+    pub fn multi(&self) -> &indicatif::MultiProgress {
+        &self.multi
+    }
+
+    /// Accesses the underlying [`BuildReporter`].
+    pub fn reporter(&self) -> &BuildReporter {
+        &self.reporter
+    }
+
+    /// Registers a bar on the [`indicatif::MultiProgress`] and binds it to a [`LaneHandle`].
+    pub fn add_lane(
+        &self,
+        lane_id: impl Into<String>,
+        label: impl Into<String>,
+        unit: impl Into<String>,
+        bar: indicatif::ProgressBar,
+    ) -> IndicatifLaneBridge {
+        let bar = self.multi.add(bar);
+        let lane = self.reporter.lane(lane_id, label);
+        IndicatifLaneBridge {
+            bar,
+            lane,
+            unit: unit.into(),
+        }
+    }
+
+    /// Finishes the build reporter cleanly.
+    pub fn finish(self) {
+        self.reporter.finish();
+    }
+}
+
+/// Paired [`indicatif::ProgressBar`] + [`LaneHandle`] produced by [`IndicatifMultiBridge::add_lane`].
+#[cfg(feature = "indicatif")]
+pub struct IndicatifLaneBridge {
+    bar: indicatif::ProgressBar,
+    lane: LaneHandle,
+    unit: String,
+}
+
+#[cfg(feature = "indicatif")]
+impl IndicatifLaneBridge {
+    /// Accesses the underlying [`indicatif::ProgressBar`].
+    pub fn bar(&self) -> &indicatif::ProgressBar {
+        &self.bar
+    }
+
+    /// Accesses the underlying [`LaneHandle`].
+    pub fn lane(&self) -> &LaneHandle {
+        &self.lane
+    }
+
+    /// Syncs the bar's current position, length, message, and ETA into AK Code.
+    pub fn sync(&self) {
+        let msg = self.bar.message();
+        if !msg.is_empty() {
+            self.lane.set_detail(msg);
+        }
+        let eta = self.bar.eta();
+        if !eta.is_zero() {
+            self.lane.set_eta(eta);
+        }
+        if let Some(len) = self.bar.length() {
+            self.lane
+                .set_progress(self.bar.position(), len, self.unit.clone());
+        } else {
+            self.lane.set_state(BuildState::Indeterminate);
+        }
+    }
+
+    /// Marks both the `indicatif` bar and the AK Code lane finished.
+    pub fn finish(&self) {
+        self.bar.finish();
+        self.lane.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    #[test]
+    fn rollup_weights_by_total_and_takes_max_active_eta() {
+        let build = BuildReporter::new("b1", "Test Build").with_transport(TransportMode::Off);
+        let k = build.lane("kernel", "Kernel");
+        let s = build.lane("system", "System");
+        let t0 = Instant::now();
+        k.set_progress_at(0, 100, "objs", t0);
+        s.set_progress_at(0, 300, "objs", t0);
+        // kernel: 50/100 (50%), system: 150/300 (50%) -> weighted 200/400 = 50.0%
+        k.set_progress_at(50, 100, "objs", t0 + Duration::from_secs(5));
+        s.set_progress_at(150, 300, "objs", t0 + Duration::from_secs(10));
+        k.set_eta(Duration::from_secs(12));
+        s.set_eta(Duration::from_secs(48));
+
+        let snap = build.snapshot();
+        assert_eq!(snap.percent, Some(50.0));
+        assert_eq!(snap.current, Some(200));
+        assert_eq!(snap.total, Some(400));
+        assert_eq!(snap.unit.as_deref(), Some("objs"));
+        assert_eq!(snap.eta_seconds, Some(48));
+        assert_eq!(snap.state, BuildState::Normal);
+
+        // Once system finishes, only kernel's active ETA (12s) remains and weighted = 350/400 = 87.5%.
+        s.finish();
+        let snap2 = build.snapshot();
+        assert_eq!(snap2.percent, Some(87.5));
+        assert_eq!(snap2.eta_seconds, Some(12));
+        assert_eq!(snap2.state, BuildState::Normal);
+
+        k.finish();
+        let snap3 = build.snapshot();
+        assert_eq!(snap3.percent, Some(100.0));
+        assert_eq!(snap3.state, BuildState::Completed);
+        assert_eq!(snap3.eta_seconds, Some(0));
+    }
+
+    #[test]
+    fn rollup_averages_percent_when_lanes_lack_totals() {
+        let build = BuildReporter::new("b2", "Mixed Build").with_transport(TransportMode::Off);
+        let a = build.lane("a", "Lane A");
+        let b = build.lane("b", "Lane B");
+        a.set_percent(20.0);
+        b.set_percent(80.0);
+        let snap = build.snapshot();
+        assert_eq!(snap.percent, Some(50.0));
+        assert_eq!(snap.current, None);
+        assert_eq!(snap.total, None);
+    }
+
+    #[test]
+    fn posts_multi_lane_build_payload_to_mock_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            // Accept up to 8 requests until build completes.
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                let is_done = buf.contains("\"state\":\"completed\"");
+                received.push(buf);
+                if is_done {
+                    break;
+                }
+            }
+            received
+        });
+
+        let build = BuildReporter::new("build-android-rom-1", "oneios-tool · Android ROM")
+            .group_id("android-rom")
+            .with_transport(TransportMode::HttpOnly)
+            .with_http_url(
+                &format!("http://127.0.0.1:{port}/api/progress"),
+                Some("tok-v2".into()),
+            );
+
+        let kernel = build.lane("kernel", "Kernel (GKI)");
+        kernel.set_pid(std::process::id());
+        kernel.set_detail("clang drivers/gpu/drm/...");
+        kernel.set_progress(2200, 2500, "objs");
+        #[cfg(feature = "resources")]
+        build.sample_resources_now();
+        build.finish();
+
+        let requests = server.join().unwrap();
+        let last = requests.last().expect("at least one HTTP POST");
+        assert!(last.contains("POST /api/progress HTTP/1.1"));
+        assert!(last.contains("Authorization: Bearer tok-v2"));
+        assert!(last.contains("\"id\":\"build-android-rom-1\""));
+        assert!(last.contains("\"groupId\":\"android-rom\""));
+        assert!(last.contains("\"lanes\":["));
+        assert!(last.contains("\"id\":\"kernel\""));
+        assert!(last.contains("\"state\":\"completed\""));
+        #[cfg(feature = "resources")]
+        assert!(last.contains("\"memoryBytes\":"));
+    }
+
+    #[test]
+    fn posts_single_lane_upsert_to_mock_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                let is_done = buf.contains("\"state\":\"completed\"");
+                received.push(buf);
+                if is_done {
+                    break;
+                }
+            }
+            received
+        });
+
+        let mut worker = LaneUpsertReporter::new(
+            "build-android-rom-1",
+            "oneios-tool · Android ROM",
+            "vendor",
+            "Vendor HALs",
+        )
+        .group_id("android-rom")
+        .with_transport(TransportMode::HttpOnly)
+        .with_http_url(
+            &format!("http://127.0.0.1:{port}/api/progress"),
+            Some("tok-lane".into()),
+        );
+        worker.set_detail("ninja vendor/qcom");
+        #[cfg(feature = "resources")]
+        worker.sample_resources();
+        worker.finish();
+
+        let requests = server.join().unwrap();
+        let raw = requests.last().expect("at least one HTTP POST");
+        assert!(raw.contains("Authorization: Bearer tok-lane"));
+        assert!(raw.contains("\"laneId\":\"vendor\""));
+        assert!(raw.contains("\"laneLabel\":\"Vendor HALs\""));
+        assert!(raw.contains("\"state\":\"completed\""));
+        #[cfg(feature = "resources")]
+        assert!(raw.contains("\"processCount\":"));
+    }
+}
