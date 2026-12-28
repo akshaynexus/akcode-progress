@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.3.1) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.3.2) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -62,6 +62,28 @@ fn main() {
 Keep the same build and lane IDs while a step is being retried. After `lane.fail("Connection lost")`, call `lane.retry("Checking submission")` before reporting new progress. This clears the old failure, counters, worker PID and estimates. Reattach a new worker with `set_pid` if needed.
 
 If another service confirms that a failed step actually succeeded, call `lane.recover("Accepted")` directly on the failed lane. Both calls return `false` for a duplicate or a finalized build. Other lanes retain their progress. Call `build.finish()` only after all retries are resolved. Use `build.fail(reason)` for a terminal failure.
+
+#### Retrying a build
+
+Reuse a job ID so AK Code replaces the previous failed or finished entry when
+the next attempt starts. Send an initial running or indeterminate update before
+work begins. Give concurrent builds different keys, such as a model and target.
+
+```rust
+use akcode_progress::{BuildReporter, EnvConfig};
+
+let config = EnvConfig::from_env();
+let id = config.build_id_for("android-project", "p3s-recovery");
+let build = BuildReporter::new(id, "Recovery · SM-G998B");
+build.set_detail("Preparing recovery");
+// Run the build, then call finish() or fail() with the actual result.
+build.finish();
+```
+
+The ID uses the destination thread, group, workspace and job key. The terminal
+is a fallback when there is no thread. The workspace can be a canonical checkout
+path or a shared name across workers. An explicit `AKCODE_PROGRESS_BUILD_ID`
+overrides this choice. Use a distinct override for each simultaneous job.
 
 ### 2. Independent subprocess worker upsert (`laneId` + `laneLabel`)
 

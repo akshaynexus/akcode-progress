@@ -5,6 +5,8 @@
 
 mod endpoint;
 pub(crate) use endpoint::HttpTarget;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,6 +65,28 @@ impl EnvConfig {
     /// Reads AK Code / T3 Code progress environment variables from the current process.
     pub fn from_env() -> Self {
         Self::read(get_env)
+    }
+
+    /// Returns a reusable ID for one logical job. AK Code replaces a finished
+    /// or failed row when a fresh running snapshot arrives with the same ID.
+    ///
+    /// Use the same workspace and job key across retries. Give concurrent
+    /// jobs distinct keys. A thread can span multiple terminals, so a terminal
+    /// only scopes the ID when the destination has no thread. An explicit
+    /// `AKCODE_PROGRESS_BUILD_ID` always wins.
+    pub fn build_id_for(&self, workspace: &str, job: &str) -> String {
+        if let Some(id) = &self.build_id {
+            return id.clone();
+        }
+        let destination = match self.thread_id.as_deref() {
+            Some(thread) => ("thread", Some(thread)),
+            None => ("terminal", self.terminal_id.as_deref()),
+        };
+        // Keep paths out of the payload. Do not include mutable credentials,
+        // endpoint aliases, process IDs or per-attempt timestamps.
+        let mut hash = DefaultHasher::new();
+        (destination, &self.group_id, workspace, job).hash(&mut hash);
+        format!("ak-job-{:016x}", hash.finish())
     }
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -702,6 +726,48 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
+
+    #[test]
+    fn retries_follow_the_destination_thread_across_terminals_and_transports() {
+        let local = EnvConfig {
+            thread_id: Some("destination".into()),
+            terminal_id: Some("old".into()),
+            ..EnvConfig::default()
+        };
+        let remote = EnvConfig::read(|key| match key {
+            "T3CODE_THREAD_ID" => Some("worker".into()),
+            "AKCODE_PROGRESS_REMOTE_THREAD_ID" => Some("destination".into()),
+            "AKCODE_PROGRESS_REMOTE_TERMINAL_ID" => Some("new".into()),
+            "AKCODE_PROGRESS_REMOTE_TOKEN" => Some("secret".into()),
+            _ => None,
+        });
+        let id = local.build_id_for("/private/project", "rom");
+        assert_eq!(id, remote.build_id_for("/private/project", "rom"));
+        assert!(!id.contains("/private/project"));
+        assert!(!id.contains("secret"));
+    }
+
+    #[test]
+    fn retry_ids_isolate_parallel_jobs_and_respect_explicit_ids() {
+        let mut config = EnvConfig::default();
+        let id = config.build_id_for("project", "rom");
+        assert_ne!(id, config.build_id_for("project", "recovery"));
+        assert_ne!(id, config.build_id_for("other", "rom"));
+        config.terminal_id = Some("one".into());
+        let terminal = config.build_id_for("project", "rom");
+        config.terminal_id = Some("two".into());
+        assert_ne!(terminal, config.build_id_for("project", "rom"));
+        config.thread_id = Some("one".into());
+        let thread = config.build_id_for("project", "rom");
+        assert_ne!(terminal, thread);
+        config.thread_id = Some("two".into());
+        assert_ne!(thread, config.build_id_for("project", "rom"));
+        config.thread_id = Some("one".into());
+        config.group_id = Some("nightly".into());
+        assert_ne!(thread, config.build_id_for("project", "rom"));
+        config.build_id = Some("provided".into());
+        assert_eq!(config.build_id_for("project", "rom"), "provided");
+    }
 
     #[test]
     fn single_task_v2_maps_states_and_attaches_the_destination() {
