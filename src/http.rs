@@ -1,11 +1,11 @@
-//! Zero-dependency non-blocking loopback HTTP/1.1 reporter for AK Code (`T3CODE_PROGRESS_URL`).
+//! Non-blocking HTTP reporter for local or explicitly selected remote AK Code sessions.
 //!
 //! Supports both v0.1 single-task payloads ([`ProgressPayload`]) and AK Code v2 multi-build /
 //! multi-lane / single-lane-upsert payloads ([`BuildPayload`], [`LanePayload`], [`SingleLanePayload`]).
 
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{self, Receiver, Sender};
+mod endpoint;
+pub(crate) use endpoint::HttpTarget;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,13 +13,11 @@ use crate::osc::{BuildState, ProgressState};
 #[cfg(feature = "resources")]
 use crate::resources::ResourceMetrics;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
-const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const MIN_V1_POST_INTERVAL: Duration = Duration::from_millis(120);
 const MIN_V2_POST_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Environment variables auto-detected when running inside AK Code / T3 Code.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvConfig {
     pub disabled: bool,
     pub enabled_explicit: bool,
@@ -32,14 +30,46 @@ pub struct EnvConfig {
     pub group_id: Option<String>,
 }
 
+impl std::fmt::Debug for EnvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvConfig")
+            .field("disabled", &self.disabled)
+            .field("enabled_explicit", &self.enabled_explicit)
+            .field("protocol_version", &self.protocol_version)
+            .field("has_url", &self.progress_url.is_some())
+            .field("has_token", &self.progress_token.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn get_env(key: &str) -> Option<String> {
+    std::env::var_os(key).map(|v| v.into_string().unwrap_or_default())
+}
+
+// Treat even a partial remote configuration as a separate session. Never
+// backfill missing remote credentials or IDs from this machine's environment.
+fn remote_requested(get: &impl Fn(&str) -> Option<String>) -> bool {
+    [
+        "AKCODE_PROGRESS_REMOTE_URL",
+        "AKCODE_PROGRESS_REMOTE_TOKEN",
+        "AKCODE_PROGRESS_REMOTE_THREAD_ID",
+        "AKCODE_PROGRESS_REMOTE_TERMINAL_ID",
+    ]
+    .iter()
+    .any(|key| get(key).is_some())
+}
+
 impl EnvConfig {
     /// Reads AK Code / T3 Code progress environment variables from the current process.
     pub fn from_env() -> Self {
-        let non_empty = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+        Self::read(get_env)
+    }
+
+    fn read(get: impl Fn(&str) -> Option<String>) -> Self {
+        let non_empty = |key: &str| {
+            get(key)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
         };
         let ak_prog = non_empty("AKCODE_PROGRESS");
         let disabled = ak_prog
@@ -50,13 +80,25 @@ impl EnvConfig {
             .as_deref()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let protocol_version = non_empty("AKCODE_PROGRESS_VERSION").and_then(|v| v.parse().ok());
-        let progress_url =
-            non_empty("AKCODE_PROGRESS_URL").or_else(|| non_empty("T3CODE_PROGRESS_URL"));
-        let progress_token =
-            non_empty("AKCODE_PROGRESS_TOKEN").or_else(|| non_empty("T3CODE_PROGRESS_TOKEN"));
-        let thread_id = non_empty("T3CODE_THREAD_ID");
-        let terminal_id = non_empty("T3CODE_TERMINAL_ID");
+        let (protocol_version, progress_url, progress_token, thread_id, terminal_id) =
+            if remote_requested(&get) {
+                (
+                    Some(2),
+                    non_empty("AKCODE_PROGRESS_REMOTE_URL"),
+                    non_empty("AKCODE_PROGRESS_REMOTE_TOKEN"),
+                    non_empty("AKCODE_PROGRESS_REMOTE_THREAD_ID"),
+                    non_empty("AKCODE_PROGRESS_REMOTE_TERMINAL_ID"),
+                )
+            } else {
+                (
+                    non_empty("AKCODE_PROGRESS_VERSION").and_then(|v| v.parse().ok()),
+                    non_empty("AKCODE_PROGRESS_URL").or_else(|| non_empty("T3CODE_PROGRESS_URL")),
+                    non_empty("AKCODE_PROGRESS_TOKEN")
+                        .or_else(|| non_empty("T3CODE_PROGRESS_TOKEN")),
+                    non_empty("T3CODE_THREAD_ID").or_else(|| non_empty("AKCODE_THREAD_ID")),
+                    non_empty("T3CODE_TERMINAL_ID").or_else(|| non_empty("AKCODE_TERMINAL_ID")),
+                )
+            };
         let build_id = non_empty("AKCODE_PROGRESS_BUILD_ID");
         let group_id = non_empty("AKCODE_PROGRESS_GROUP_ID");
         Self {
@@ -80,6 +122,12 @@ impl EnvConfig {
             || self.enabled_explicit
             || self.protocol_version.is_some()
     }
+
+    /// Checks endpoint eligibility without sending an HTTP request. This does not
+    /// establish reachability or authenticate with the backend.
+    pub fn has_http_target(&self) -> bool {
+        HttpTarget::from_config(self).is_some()
+    }
 }
 
 /// Structured v0.1 payload sent to AK Code's loopback progress endpoint.
@@ -97,11 +145,32 @@ pub struct ProgressPayload {
 impl ProgressPayload {
     /// Encodes this payload as compact JSON without external serializer crates.
     pub fn to_json(&self) -> String {
+        self.encode(None)
+    }
+
+    // Keep the v1 API intact while speaking the receiver's declared protocol.
+    fn encode(&self, session: Option<&TaskSession>) -> String {
         let mut out = String::with_capacity(192);
         out.push_str("{\"id\":");
         push_json_string(&mut out, &self.id);
         out.push_str(",\"state\":");
-        push_json_string(&mut out, self.state.wire_name());
+        if let Some(session) = session {
+            push_json_string(&mut out, self.state.to_build_state().wire_name());
+            if let Some(id) = &session.thread_id {
+                out.push_str(",\"threadId\":");
+                push_json_string(&mut out, id);
+            }
+            if let Some(id) = &session.terminal_id {
+                out.push_str(",\"terminalId\":");
+                push_json_string(&mut out, id);
+            }
+            if self.label.is_none() {
+                out.push_str(",\"label\":");
+                push_json_string(&mut out, &self.id);
+            }
+        } else {
+            push_json_string(&mut out, self.state.wire_name());
+        }
         if let Some(pct) = self.percent {
             out.push_str(&format!(",\"percent\":{}", pct.min(100)));
         }
@@ -458,104 +527,83 @@ fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct HttpTarget {
-    host_header: String,
-    addr: SocketAddr,
-    path: String,
-    token: Option<String>,
+struct TaskSession {
+    thread_id: Option<String>,
+    terminal_id: Option<String>,
 }
 
-impl HttpTarget {
-    /// Parses a loopback HTTP URL such as `http://127.0.0.1:3773/api/progress`.
-    /// Rejects non-loopback hosts so progress tokens can never leak over the network.
-    pub(crate) fn parse_loopback(raw_url: &str, token: Option<String>) -> Option<Self> {
-        let rest = raw_url.trim().strip_prefix("http://")?;
-        let (authority, path_part) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        let (host, port): (&str, u16) = if authority.starts_with('[') {
-            let end = authority.find(']')?;
-            let h = &authority[1..end];
-            let p = authority[end + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(80);
-            (h, p)
-        } else if let Some(colon) = authority.rfind(':') {
-            (&authority[..colon], authority[colon + 1..].parse().ok()?)
-        } else {
-            (authority, 80)
-        };
+// A slow network must never accumulate queued snapshots or delay the final
+// update behind stale state transitions. Only the latest state matters.
+#[derive(Default)]
+struct Pending {
+    json: Option<String>,
+    immediate: bool,
+    exit: bool,
+}
 
-        let host_lower = host.to_ascii_lowercase();
-        let allowed = host_lower == "127.0.0.1" || host_lower == "localhost" || host_lower == "::1";
-        if !allowed {
-            return None;
-        }
-        let addr = (host, port)
-            .to_socket_addrs()
-            .ok()?
-            .find(|a| a.ip().is_loopback())?;
-        let host_header = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        Some(Self {
-            host_header,
-            addr,
-            path: path_part.to_string(),
-            token: token.filter(|t| !t.trim().is_empty()),
-        })
-    }
+#[derive(Default)]
+struct Mailbox {
+    pending: Mutex<Pending>,
+    changed: Condvar,
+}
 
-    pub(crate) fn from_env() -> Option<Self> {
-        let env = EnvConfig::from_env();
-        let url = env.progress_url?;
-        Self::parse_loopback(&url, env.progress_token)
-    }
-
-    fn post(&self, body: &str) {
-        let Ok(mut stream) = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT) else {
+impl Mailbox {
+    fn update(&self, json: Option<String>, immediate: bool, exit: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.exit {
             return;
-        };
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(WRITE_TIMEOUT));
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.path,
-            self.host_header,
-            body.len()
-        );
-        if let Some(token) = &self.token {
-            req.push_str("Authorization: Bearer ");
-            req.push_str(token);
-            req.push_str("\r\n");
         }
-        req.push_str("\r\n");
-        req.push_str(body);
-        let _ = stream.write_all(req.as_bytes());
-        let _ = stream.flush();
+        if json.is_some() {
+            pending.json = json;
+        }
+        pending.immediate |= immediate;
+        pending.exit = exit;
+        self.changed.notify_one();
+    }
+
+    fn next(&self, deadline: Instant) -> Pending {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if pending.exit
+                || pending.immediate
+                || (pending.json.is_some() && Instant::now() >= deadline)
+            {
+                return std::mem::take(&mut pending);
+            }
+            pending = if pending.json.is_none() {
+                self.changed
+                    .wait(pending)
+                    .unwrap_or_else(|e| e.into_inner())
+            } else {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                self.changed
+                    .wait_timeout(pending, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            };
+        }
     }
 }
 
-enum WorkerMsg {
-    Update(String),
-    Immediate(String),
-    FlushAndExit(Option<String>),
-}
-
-/// Non-blocking coalescing HTTP worker. Never blocks hot caller loops.
 pub(crate) struct HttpReporter {
-    tx: Sender<WorkerMsg>,
+    mailbox: Arc<Mailbox>,
     handle: Option<JoinHandle<()>>,
+    task_session: Option<TaskSession>,
+    remote: bool,
 }
 
 impl HttpReporter {
-    pub(crate) fn spawn(target: HttpTarget) -> Self {
-        Self::spawn_with_interval(target, MIN_V1_POST_INTERVAL)
+    pub(crate) fn spawn(target: HttpTarget, env: &EnvConfig) -> Self {
+        if env.protocol_version.unwrap_or(1) >= 2 || target.is_remote() {
+            let mut reporter = Self::spawn_v2(target);
+            reporter.task_session = Some(TaskSession {
+                thread_id: env.thread_id.clone(),
+                terminal_id: env.terminal_id.clone(),
+            });
+            reporter
+        } else {
+            Self::spawn_with_interval(target, MIN_V1_POST_INTERVAL)
+        }
     }
 
     pub(crate) fn spawn_v2(target: HttpTarget) -> Self {
@@ -563,107 +611,89 @@ impl HttpReporter {
     }
 
     fn spawn_with_interval(target: HttpTarget, min_interval: Duration) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let remote = target.is_remote();
+        let mailbox = Arc::new(Mailbox::default());
+        let worker = Arc::clone(&mailbox);
         let handle = thread::Builder::new()
             .name("akcode-progress-http".into())
-            .spawn(move || run_worker(target, rx, min_interval))
+            .spawn(move || run_worker(target, worker, min_interval))
             .ok();
-        Self { tx, handle }
+        Self {
+            mailbox,
+            handle,
+            remote,
+            task_session: None,
+        }
     }
 
     pub(crate) fn send(&self, payload: ProgressPayload) {
-        let _ = self.tx.send(WorkerMsg::Update(payload.to_json()));
+        self.send_json(payload.encode(self.task_session.as_ref()), false);
+    }
+
+    // The receiving AK Code server samples PIDs on its own host. Keep local
+    // resource samples but never ask it to look up a foreign process number.
+    pub(crate) fn build_json(&self, mut payload: BuildPayload) -> String {
+        if self.remote {
+            payload.pid = None;
+            for lane in &mut payload.lanes {
+                lane.pid = None;
+            }
+        }
+        payload.to_json()
+    }
+
+    pub(crate) fn lane_json(&self, mut payload: SingleLanePayload) -> String {
+        if self.remote {
+            payload.pid = None;
+        }
+        payload.to_json()
     }
 
     pub(crate) fn send_json(&self, json: String, immediate: bool) {
-        let msg = if immediate {
-            WorkerMsg::Immediate(json)
-        } else {
-            WorkerMsg::Update(json)
-        };
-        let _ = self.tx.send(msg);
+        self.mailbox.update(Some(json), immediate, false);
     }
 
     pub(crate) fn finish(mut self, final_payload: Option<ProgressPayload>) {
-        self.finish_json(final_payload.map(|p| p.to_json()));
+        self.finish_json(final_payload.map(|p| p.encode(self.task_session.as_ref())));
     }
 
     pub(crate) fn finish_json(&mut self, final_json: Option<String>) {
-        let _ = self.tx.send(WorkerMsg::FlushAndExit(final_json));
+        self.mailbox.update(final_json, true, true);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_worker(target: HttpTarget, rx: Receiver<WorkerMsg>, min_interval: Duration) {
-    let mut last_sent = Instant::now() - min_interval;
-    let mut pending: Option<String> = None;
-
-    loop {
-        let next = if pending.is_some() {
-            let wait = min_interval.saturating_sub(last_sent.elapsed());
-            match rx.recv_timeout(wait) {
-                Ok(m) => Some(m),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(body) = pending.take() {
-                        target.post(&body);
-                        last_sent = Instant::now();
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            }
-        } else {
-            rx.recv().ok()
-        };
-
-        let Some(msg) = next else {
-            break;
-        };
-
-        match msg {
-            WorkerMsg::Update(body) => {
-                pending = Some(body);
-                // Drain queued updates so only the freshest state is sent.
-                while let Ok(more) = rx.try_recv() {
-                    match more {
-                        WorkerMsg::Update(b) => pending = Some(b),
-                        WorkerMsg::Immediate(b) => {
-                            pending = None;
-                            target.post(&b);
-                            last_sent = Instant::now();
-                        }
-                        WorkerMsg::FlushAndExit(final_b) => {
-                            if let Some(fb) = final_b.or(pending.take()) {
-                                target.post(&fb);
-                            }
-                            return;
-                        }
-                    }
-                }
-                if last_sent.elapsed() >= min_interval {
-                    if let Some(body) = pending.take() {
-                        target.post(&body);
-                        last_sent = Instant::now();
-                    }
-                }
-            }
-            WorkerMsg::Immediate(body) => {
-                pending = None;
-                target.post(&body);
-                last_sent = Instant::now();
-            }
-            WorkerMsg::FlushAndExit(final_b) => {
-                if let Some(fb) = final_b.or(pending.take()) {
-                    target.post(&fb);
-                }
-                return;
-            }
+impl Drop for HttpReporter {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.mailbox.update(None, true, true);
         }
     }
-    if let Some(body) = pending.take() {
-        target.post(&body);
+}
+
+fn run_worker(target: HttpTarget, mailbox: Arc<Mailbox>, min_interval: Duration) {
+    let mut deadline = Instant::now();
+    let debug = std::env::var("AKCODE_PROGRESS_DEBUG").as_deref() == Ok("1");
+    let mut last = None;
+    loop {
+        let pending = mailbox.next(deadline);
+        if let Some(body) = pending.json {
+            let status = target.send(&body, debug);
+            // Keep credentials, URLs, headers and response text out of logs.
+            if debug && last != Some(status) {
+                match status {
+                    Some(code) => eprintln!("akcode-progress HTTP {code}"),
+                    None => eprintln!("akcode-progress received no HTTP status"),
+                }
+                last = Some(status);
+            }
+            deadline = Instant::now() + min_interval;
+        }
+        if pending.exit {
+            break;
+        }
     }
 }
 
@@ -674,10 +704,71 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn rejects_non_loopback_urls() {
-        assert!(HttpTarget::parse_loopback("http://example.com:3773/api/progress", None).is_none());
-        assert!(HttpTarget::parse_loopback("https://127.0.0.1:3773/api/progress", None).is_none());
-        assert!(HttpTarget::parse_loopback("http://127.0.0.1:3773/api/progress", None).is_some());
+    fn single_task_v2_maps_states_and_attaches_the_destination() {
+        let session = TaskSession {
+            thread_id: Some("thread".into()),
+            terminal_id: Some("term".into()),
+        };
+        let mut task = ProgressPayload {
+            id: "build-1".into(),
+            state: ProgressState::Running,
+            label: None,
+            detail: None,
+            percent: Some(24),
+            eta_seconds: None,
+            elapsed_ms: 12,
+        };
+        assert!(task.to_json().contains("\"state\":\"running\""));
+        let json = task.encode(Some(&session));
+        for field in [
+            "\"state\":\"normal\"",
+            "\"threadId\":\"thread\"",
+            "\"terminalId\":\"term\"",
+            "\"label\":\"build-1\"",
+        ] {
+            assert!(json.contains(field));
+        }
+        task.state = ProgressState::Clear;
+        assert!(task.to_json().contains("\"state\":\"done\""));
+        assert!(task
+            .encode(Some(&session))
+            .contains("\"state\":\"completed\""));
+    }
+
+    #[test]
+    fn slow_transport_only_keeps_the_latest_snapshot_and_final_state() {
+        let queue = Mailbox::default();
+        for i in 0..20020 {
+            queue.update(Some(i.to_string()), i == 1, false);
+        }
+        let pending = queue.next(Instant::now());
+        assert!(pending.immediate);
+        assert_eq!(pending.json.as_deref(), Some("20019"));
+        queue.update(Some("stale".into()), false, false);
+        queue.update(Some("final".into()), true, true);
+        queue.update(Some("late".into()), true, false);
+        let pending = queue.next(Instant::now());
+        assert!(pending.exit);
+        assert_eq!(pending.json.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn foreign_process_numbers_stay_off_the_wire() {
+        let remote = HttpReporter {
+            mailbox: Arc::default(),
+            handle: None,
+            task_session: None,
+            remote: true,
+        };
+        let build =
+            crate::BuildReporter::new("test", "Build").with_transport(crate::TransportMode::Off);
+        build.lane("compile", "Compile").set_pid(123);
+        assert!(build.snapshot().to_json().contains("\"pid\":123"));
+        assert!(!remote.build_json(build.snapshot()).contains("\"pid\":"));
+        let lane = crate::LaneUpsertReporter::new("test", "Build", "link", "Link")
+            .with_transport(crate::TransportMode::Off)
+            .pid(456);
+        assert!(!remote.lane_json(lane.snapshot()).contains("\"pid\":"));
     }
 
     #[test]
@@ -697,7 +788,7 @@ mod tests {
             buf
         });
 
-        let reporter = HttpReporter::spawn(target);
+        let reporter = HttpReporter::spawn(target, &EnvConfig::default());
         reporter.finish(Some(ProgressPayload {
             id: "oneios".into(),
             state: ProgressState::Running,

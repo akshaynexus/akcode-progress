@@ -37,7 +37,7 @@ pub enum TransportMode {
     Auto,
     /// Emit OSC 9;4 to stderr only.
     OscOnly,
-    /// POST to the loopback progress URL only.
+    /// POST to the selected local or remote progress endpoint only.
     HttpOnly,
     /// Disable all output (useful in tests or when `AKCODE_PROGRESS=0`).
     Off,
@@ -64,16 +64,14 @@ pub struct Progress {
 impl Progress {
     /// Creates a new progress reporter with the given human-readable label.
     pub fn new(label: impl Into<String>) -> Self {
-        let disabled = std::env::var("AKCODE_PROGRESS")
-            .map(|v| v.trim() == "0" || v.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
-        let transport = if disabled {
+        let env = EnvConfig::from_env();
+        let transport = if env.disabled {
             TransportMode::Off
         } else {
             TransportMode::Auto
         };
         let http = if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
-            http::HttpTarget::from_env().map(http::HttpReporter::spawn)
+            http::HttpTarget::from_config(&env).map(|t| http::HttpReporter::spawn(t, &env))
         } else {
             None
         };

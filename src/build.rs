@@ -229,7 +229,7 @@ impl BuildInner {
         if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
             if let Ok(guard) = self.http.lock() {
                 if let Some(http) = guard.as_ref() {
-                    http.send_json(payload.to_json(), immediate);
+                    http.send_json(http.build_json(payload), immediate);
                 }
             }
         }
@@ -277,7 +277,7 @@ impl BuildInner {
 
         if let Ok(mut guard) = self.http.lock() {
             if let Some(mut http) = guard.take() {
-                http.finish_json(Some(payload.to_json()));
+                http.finish_json(Some(http.build_json(payload)));
             }
         }
     }
@@ -317,10 +317,7 @@ impl BuildReporter {
             TransportMode::Auto
         };
         let http = if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
-            env.progress_url
-                .as_deref()
-                .and_then(|u| HttpTarget::parse_loopback(u, env.progress_token.clone()))
-                .map(HttpReporter::spawn_v2)
+            HttpTarget::from_config(&env).map(HttpReporter::spawn_v2)
         } else {
             None
         };
@@ -741,10 +738,7 @@ impl LaneUpsertReporter {
             TransportMode::Auto
         };
         let http = if matches!(transport, TransportMode::Auto | TransportMode::HttpOnly) {
-            env.progress_url
-                .as_deref()
-                .and_then(|u| HttpTarget::parse_loopback(u, env.progress_token.clone()))
-                .map(HttpReporter::spawn_v2)
+            HttpTarget::from_config(&env).map(HttpReporter::spawn_v2)
         } else {
             None
         };
@@ -869,7 +863,7 @@ impl LaneUpsertReporter {
         self.finished = true;
         let payload = self.snapshot();
         if let Some(mut http) = self.http.take() {
-            http.finish_json(Some(payload.to_json()));
+            http.finish_json(Some(http.lane_json(payload)));
         }
     }
 
@@ -879,7 +873,7 @@ impl LaneUpsertReporter {
         self.finished = true;
         let payload = self.snapshot();
         if let Some(mut http) = self.http.take() {
-            http.finish_json(Some(payload.to_json()));
+            http.finish_json(Some(http.lane_json(payload)));
         }
     }
 
@@ -892,7 +886,7 @@ impl LaneUpsertReporter {
             TransportMode::Auto | TransportMode::HttpOnly
         ) {
             if let Some(http) = &self.http {
-                http.send_json(self.snapshot().to_json(), immediate);
+                http.send_json(http.lane_json(self.snapshot()), immediate);
             }
         }
     }
@@ -907,7 +901,7 @@ impl Drop for LaneUpsertReporter {
         self.finished = true;
         let payload = self.snapshot();
         if let Some(mut http) = self.http.take() {
-            http.finish_json(Some(payload.to_json()));
+            http.finish_json(Some(http.lane_json(payload)));
         }
     }
 }

@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight, **zero-dependency** Rust crate (v0.2.0) for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.3.0) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -12,7 +12,8 @@ Lightweight, **zero-dependency** Rust crate (v0.2.0) for reporting live progress
   - **macOS:** direct `libSystem` (`proc_listallpids`, `proc_pidinfo`, `proc_pid_rusage`) tree walker.
   - **Windows:** direct Win32 (`CreateToolhelp32Snapshot`, `GetProcessMemoryInfo`, `GetProcessTimes`, `GetProcessIoCounters`) tree walker.
 - **Dual transport (automatic):**
-  - **Direct loopback HTTP (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`):** Coalesced non-blocking JSON updates (throttled to <=4 Hz, flushed immediately on state changes, `finish()`, `fail()`, and `Drop`) with bearer token auth (`T3CODE_PROGRESS_TOKEN` / `AKCODE_PROGRESS_TOKEN`).
+  - **Local HTTP (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`):** Coalesced non-blocking JSON updates (throttled to <=4 Hz, flushed immediately on state changes, `finish()`, `fail()`, and `Drop`) with bearer token auth (`T3CODE_PROGRESS_TOKEN` / `AKCODE_PROGRESS_TOKEN`).
+  - **Remote reporting** supports a verified Tailscale connection on Linux and an optional HTTPS transport for T3 Connect or another trusted AK Code host.
   - **OSC `9;4` escape sequences:** Emits aggregate `\x1b]9;4;<state>;<percent>;<label>\x07` to `stderr` when running outside AK Code or on standard OSC `9;4` terminals.
 - **100% v0.1 backwards compatible:** `Progress` (`ProgressReporter`), `StageProgress`, `ProgressIteratorExt`, `parse_progress_line`, and `IndicatifBridge` continue working unchanged.
 - **Optional `indicatif` bridges** (`features = ["indicatif"]`): `IndicatifBridge` (single bar) and `IndicatifMultiBridge` (multi-lane `MultiProgress`).
@@ -110,11 +111,43 @@ lane.finish();
 bridge.finish();
 ```
 
+## Reporting to this machine
+
+Use the environment injected by AK Code. This works when the UI is on a different computer or phone but the build runs on the server hosting its thread. Leave the remote settings unset.
+
+Loopback and explicit `with_http_url` targets retain their usual behavior. For a server bound exclusively to a local interface such as the machine's own Tailscale address, the crate requires an enabled session, thread ID and token. The numeric `T3CODE_PROGRESS_URL` must exactly match `http://<T3CODE_HOST>:<T3CODE_PORT>/api/progress`. The reporter checks the OS-selected source address and both ends of the TCP connection before sending credentials. Overriding the URL alone cannot authorize a network peer.
+
+## Reporting from another build machine
+
+Choose the receiving environment's endpoint and pass the following variables **together**, scoped to the reporter process. Use a trusted job environment or secret manager. Keep tokens out of arguments, build logs, project files and shell profiles.
+
+| Variable | Value on the build machine |
+| --- | --- |
+| `AKCODE_PROGRESS_REMOTE_URL` | Exact destination URL ending in `/api/progress` |
+| `AKCODE_PROGRESS_REMOTE_TOKEN` | The destination server's current progress token |
+| `AKCODE_PROGRESS_REMOTE_THREAD_ID` | The destination's thread ID |
+| `AKCODE_PROGRESS_REMOTE_TERMINAL_ID` | Optional terminal ID on the destination |
+
+Obtain the token and thread ID from the destination job's injected `T3CODE_PROGRESS_TOKEN` and `T3CODE_THREAD_ID`. The token can write progress to that server. Share it only with a trusted worker and refresh it when the server restarts. Pairing codes, account credentials and tunnel credentials cannot substitute for a progress token.
+
+- **Tailscale on Linux** works with the default features. Use a numeric peer URL such as `http://100.64.0.42:3773/api/progress` or `http://[fd7a:115c:a1e0::42]:3773/api/progress`. The local daemon at `/var/run/tailscale/tailscaled.sock` must confirm a [Tailscale dial](https://github.com/tailscale/tailscale/blob/main/ipn/localapi/localapi.go) before each request. A direct-dial response, missing socket or unsupported daemon stops delivery. The IP range alone is insufficient.
+- **T3 Connect and other HTTPS hosts** require `features = ["https"]` on the crate dependency. Use the trusted environment's **HTTPS tunnel origin** followed by `/api/progress`, for example `https://your-environment.example/api/progress`. Use the actual environment hostname obtained from your link. A dashboard, pairing link or relay address leads to a different service. The endpoint must accept the progress API. HTTPS also works for a Tailscale Serve hostname with a valid certificate. The client verifies the certificate, ignores proxy settings and never follows redirects.
+
+Any remote setting selects a separate v2 session. Incomplete or invalid settings disable HTTP reporting without borrowing credentials or thread IDs from the local job. Process IDs are omitted on remote requests so the destination cannot sample an unrelated process. Resource metrics collected on the build machine can still be sent. Choose a unique build ID for concurrent workers unless they deliberately update different lanes of one build.
+
+## Checking delivery
+
+`EnvConfig::from_env().has_http_target()` checks configuration without posting. `AKCODE_PROGRESS_DEBUG=1` writes the first HTTP result and subsequent changes to stderr, omitting URLs, tokens, headers and payloads. HTTP 200 indicates backend acceptance. Check the destination thread's live counters separately. HTTP 401 usually means the destination token needs refreshing. A missing status can indicate an unreachable host, a declined Tailscale route or TLS validation failure.
+
+The worker retains the newest pending update during a slow connection and flushes the final state on completion. The single-task API uses the v2 state names and thread fields when the server advertises v2. Legacy v1 serialization stays available. For CI, use `TransportMode::HttpOnly` to keep OSC text out of redirected logs.
+
+Run `cargo test --all-features` to exercise all transports. On Linux the HTTPS test needs the OpenSSL CLI to generate a one-use in-memory certificate. The tests use isolated sockets and require no remote account.
+
 ## Environment Variables
 
 | Variable | Purpose |
 | --- | --- |
-| `T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` | Loopback HTTP endpoint injected automatically by AK Code (e.g. `http://127.0.0.1:3773/api/progress`) |
+| `T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` | Local HTTP endpoint injected automatically by AK Code (e.g. `http://127.0.0.1:3773/api/progress`) |
 | `T3CODE_PROGRESS_TOKEN` / `AKCODE_PROGRESS_TOKEN` | Bearer token sent in `Authorization: Bearer <token>` |
 | `T3CODE_THREAD_ID` / `T3CODE_TERMINAL_ID` | Attached automatically to AK Code v2 payloads |
 | `AKCODE_PROGRESS` | Set to `0` or `false` to disable all emission; `1` to opt in explicitly |
