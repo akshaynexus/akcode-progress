@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.3.0) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.3.1) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -56,6 +56,12 @@ fn main() {
     build.finish();
 }
 ```
+
+#### Recover a failed lane
+
+Keep the same build and lane IDs while a step is being retried. After `lane.fail("Connection lost")`, call `lane.retry("Checking submission")` before reporting new progress. This clears the old failure, counters, worker PID and estimates. Reattach a new worker with `set_pid` if needed.
+
+If another service confirms that a failed step actually succeeded, call `lane.recover("Accepted")` directly on the failed lane. Both calls return `false` for a duplicate or a finalized build. Other lanes retain their progress. Call `build.finish()` only after all retries are resolved. Use `build.fail(reason)` for a terminal failure.
 
 ### 2. Independent subprocess worker upsert (`laneId` + `laneLabel`)
 

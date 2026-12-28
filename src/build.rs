@@ -63,6 +63,12 @@ impl LaneState {
         }
     }
 
+    fn reset_failure(&mut self) {
+        if self.state == BuildState::Error {
+            *self = Self::new(self.id.clone(), self.label.clone());
+        }
+    }
+
     fn to_payload(&self, now: Instant) -> LanePayload {
         let eta = if self.state.is_terminal() {
             Some(0)
@@ -191,7 +197,7 @@ impl BuildInner {
     fn emit(&self, immediate: bool) {
         let (payload, transport, should_osc) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.transport == TransportMode::Off {
+            if st.finished || st.transport == TransportMode::Off {
                 return;
             }
             let now = Instant::now();
@@ -245,11 +251,19 @@ impl BuildInner {
 
         let (payload, transport) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.finished || st.transport == TransportMode::Off {
+            if st.finished {
                 return;
             }
+            // A successful sibling must not turn an unresolved failure into a green build.
+            let aggregate = if final_state == BuildState::Completed
+                && st.lanes.values().any(|l| l.state == BuildState::Error)
+            {
+                BuildState::Error
+            } else {
+                final_state
+            };
             st.finished = true;
-            st.explicit_state = Some(final_state);
+            st.explicit_state = Some(aggregate);
             if let Some(r) = reason {
                 st.explicit_detail = Some(r);
             }
@@ -275,6 +289,9 @@ impl BuildInner {
             let _ = stderr.flush();
         }
 
+        if matches!(transport, TransportMode::Off | TransportMode::OscOnly) {
+            return;
+        }
         if let Ok(mut guard) = self.http.lock() {
             if let Some(mut http) = guard.take() {
                 http.finish_json(Some(http.build_json(payload)));
@@ -515,6 +532,7 @@ impl LaneHandle {
                 return;
             };
             let prev_state = lane.state;
+            lane.reset_failure();
             lane.current = Some(current);
             lane.total = Some(total);
             if !unit_str.trim().is_empty() {
@@ -557,6 +575,7 @@ impl LaneHandle {
                 return;
             };
             let prev_state = lane.state;
+            lane.reset_failure();
             lane.percent = Some(round1(clamped));
             if let Some(d) = lane.eta_estimator.update_at(clamped, now) {
                 lane.eta_seconds = Some(d.as_secs());
@@ -596,6 +615,9 @@ impl LaneHandle {
                 return;
             };
             let prev = lane.state;
+            if state != BuildState::Error {
+                lane.reset_failure();
+            }
             lane.state = state;
             if state == BuildState::Completed {
                 lane.percent = Some(100.0);
@@ -630,6 +652,9 @@ impl LaneHandle {
                 return false;
             };
             let prev = lane.state;
+            if parsed.state.to_build_state() != BuildState::Error {
+                lane.reset_failure();
+            }
             if let Some(detail) = parsed.detail.or(parsed.label) {
                 lane.detail = Some(detail);
             }
@@ -650,6 +675,51 @@ impl LaneHandle {
             prev != lane.state
         };
         self.inner.emit(state_changed);
+        true
+    }
+
+    /// Retry a failed lane in the current build. Resets the previous worker's
+    /// counters, PID and estimates without changing sibling lanes.
+    pub fn retry(&self, detail: impl Into<String>) -> bool {
+        self.resolve_failure(detail.into(), BuildState::Normal)
+    }
+
+    /// Confirm a failed step succeeded externally, without rerunning it.
+    pub fn recover(&self, detail: impl Into<String>) -> bool {
+        self.resolve_failure(detail.into(), BuildState::Completed)
+    }
+
+    fn resolve_failure(&self, detail: String, state: BuildState) -> bool {
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.finished {
+                return false;
+            }
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return false;
+            };
+            if lane.state != BuildState::Error {
+                return false;
+            }
+            lane.reset_failure();
+            lane.detail = Some(if detail.trim().is_empty() {
+                if state == BuildState::Completed {
+                    "Recovered"
+                } else {
+                    "Retrying"
+                }
+                .to_owned()
+            } else {
+                detail
+            });
+            lane.state = state;
+            lane.percent = Some(if state == BuildState::Completed {
+                100.0
+            } else {
+                0.0
+            });
+        }
+        self.inner.emit(true);
         true
     }
 
@@ -1116,10 +1186,13 @@ fn rollup_detail(lanes: &[LanePayload]) -> Option<String> {
         .filter(|l| l.state == BuildState::Error)
         .count();
     if failed > 0 {
-        Some(format!(
-            "{failed} lane{} failed",
-            if failed == 1 { "" } else { "s" }
-        ))
+        let first = lanes.iter().find(|l| l.state == BuildState::Error)?;
+        let failure = if failed == 1 {
+            format!("{} failed", first.label)
+        } else {
+            format!("{failed} lanes failed")
+        };
+        Some(format!("{failure} · {done}/{} complete", lanes.len()))
     } else if active == 0 && done == lanes.len() {
         Some(format!("{done}/{} lanes complete", lanes.len()))
     } else if done > 0 {
@@ -1237,6 +1310,51 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
+
+    #[test]
+    fn retry_and_recovery_keep_siblings_and_clear_failed_attempt_data() {
+        let build = BuildReporter::new("release", "Release").with_transport(TransportMode::Off);
+        let linux = build.lane("linux", "Linux");
+        let mac = build.lane("mac", "Mac");
+        linux.finish();
+        mac.set_progress(4, 5, "steps");
+        mac.set_pid(77);
+        mac.set_eta(Duration::from_secs(42));
+        mac.fail("Timeout");
+        assert_eq!(
+            build.snapshot().detail.as_deref(),
+            Some("Mac failed · 1/2 complete")
+        );
+        assert!(mac.retry("Checking submission"));
+        assert!(!mac.retry("Duplicate"));
+        let snap = build.snapshot();
+        assert_eq!(snap.state, BuildState::Normal);
+        assert_eq!(snap.percent, Some(50.0));
+        assert_eq!(snap.lanes[0].state, BuildState::Completed);
+        let row = &snap.lanes[1];
+        assert_eq!(row.detail.as_deref(), Some("Checking submission"));
+        assert_eq!((row.pid, row.current, row.eta_seconds), (None, None, None));
+        mac.fail("Connection lost");
+        assert!(mac.recover("Accepted"));
+        assert!(!mac.recover("Duplicate"));
+        let done = build.snapshot();
+        assert_eq!(done.state, BuildState::Completed);
+        assert_eq!(done.percent, Some(100.0));
+        assert!(!done.to_json().contains("Connection lost"));
+        assert!(done.to_json().contains("Accepted"));
+    }
+
+    #[test]
+    fn explicit_finish_does_not_hide_failed_lanes() {
+        let build = BuildReporter::new("release", "Release").with_transport(TransportMode::Off);
+        let mac = build.lane("mac", "Mac");
+        let other = build.lane("other", "Sibling");
+        mac.fail("Timeout");
+        build.finish();
+        assert_eq!(other.snapshot().unwrap().state, BuildState::Completed);
+        assert_eq!(build.snapshot().state, BuildState::Error);
+        assert!(!mac.retry("Too late"));
+    }
 
     #[test]
     fn rollup_weights_by_total_and_takes_max_active_eta() {
