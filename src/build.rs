@@ -16,11 +16,12 @@ use crate::osc::{format_osc94, BuildState};
 use crate::parser::parse_progress_line;
 #[cfg(feature = "resources")]
 use crate::resources::{ProcessTreeSampler, ResourceMetrics};
-use crate::TransportMode;
+use crate::{TransferProgress, TransportMode};
 
 const OSC_MIN_INTERVAL: Duration = Duration::from_millis(120);
 
 struct LaneState {
+    transferring: bool,
     id: String,
     label: String,
     detail: Option<String>,
@@ -43,6 +44,7 @@ struct LaneState {
 impl LaneState {
     fn new(id: String, label: String) -> Self {
         Self {
+            transferring: false,
             id,
             label,
             detail: None,
@@ -60,6 +62,20 @@ impl LaneState {
             resources: None,
             eta_estimator: EtaEstimator::new(),
             rate_estimator: RateEstimator::new(),
+        }
+    }
+
+    fn clear_transfer(&mut self) {
+        if self.transferring {
+            self.transferring = false;
+            self.detail = None;
+            self.percent = None;
+            self.rate = None;
+            self.rate_unit = None;
+            self.eta_seconds = None;
+            self.explicit_eta = None;
+            self.eta_estimator = EtaEstimator::new();
+            self.rate_estimator = RateEstimator::new();
         }
     }
 
@@ -533,6 +549,7 @@ impl LaneHandle {
             };
             let prev_state = lane.state;
             lane.reset_failure();
+            lane.clear_transfer();
             lane.current = Some(current);
             lane.total = Some(total);
             if !unit_str.trim().is_empty() {
@@ -576,6 +593,7 @@ impl LaneHandle {
             };
             let prev_state = lane.state;
             lane.reset_failure();
+            lane.clear_transfer();
             lane.percent = Some(round1(clamped));
             if let Some(d) = lane.eta_estimator.update_at(clamped, now) {
                 lane.eta_seconds = Some(d.as_secs());
@@ -618,6 +636,9 @@ impl LaneHandle {
             if state != BuildState::Error {
                 lane.reset_failure();
             }
+            if state == BuildState::Indeterminate {
+                lane.clear_transfer();
+            }
             lane.state = state;
             if state == BuildState::Completed {
                 lane.percent = Some(100.0);
@@ -639,12 +660,45 @@ impl LaneHandle {
         self.inner.emit(false);
     }
 
+    /// Apply one transfer sample, including rate changes at the same percentage.
+    /// Use an indeterminate state for the subsequent validation phase.
+    pub fn set_transfer(&self, sample: &TransferProgress) {
+        let changed = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            let prev = lane.state;
+            lane.reset_failure();
+            if !lane.transferring {
+                lane.eta_estimator = EtaEstimator::new();
+                lane.transferring = true;
+            }
+            lane.current = None;
+            lane.total = None;
+            lane.unit = None;
+            lane.state = BuildState::Normal;
+            lane.percent = Some(sample.percent.min(100).into());
+            lane.detail = Some(sample.detail(sample.label));
+            lane.rate = sample.bytes_per_second.map(|v| v as f64);
+            lane.rate_unit = lane.rate.map(|_| "B/s".to_owned());
+            lane.explicit_eta = sample.eta;
+            lane.eta_seconds = None;
+            prev != lane.state
+        };
+        self.inner.emit(changed);
+    }
+
     /// Parses one line of subprocess output (`curl`, `git`, `ninja`, `cmake`, Soong, OSC 9;4)
     /// and applies any extracted progress, detail, or ETA to this lane.
     pub fn feed_line(&self, line: &str) -> bool {
         let Some(parsed) = parse_progress_line(line) else {
             return false;
         };
+        if let Some(transfer) = parsed.transfer() {
+            self.set_transfer(&transfer);
+            return true;
+        }
         let now = Instant::now();
         let state_changed = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -655,6 +709,7 @@ impl LaneHandle {
             if parsed.state.to_build_state() != BuildState::Error {
                 lane.reset_failure();
             }
+            lane.clear_transfer();
             if let Some(detail) = parsed.detail.or(parsed.label) {
                 lane.detail = Some(detail);
             }
@@ -1126,6 +1181,19 @@ pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
                 has_rate.then(|| round1(total_rate)),
                 has_rate.then_some(ru).flatten(),
             )
+        } else if lanes
+            .iter()
+            .all(|l| l.rate_unit.as_deref() == Some("B/s") || l.state.is_terminal())
+            && has_rate
+        {
+            // Native meters supply a rate even without a byte total.
+            (
+                None,
+                None,
+                None,
+                Some(round1(total_rate)),
+                Some("B/s".to_owned()),
+            )
         } else {
             (None, None, None, None, None)
         };
@@ -1173,6 +1241,14 @@ pub fn rollup_eta(lanes: &[LanePayload]) -> Option<u64> {
 }
 
 fn rollup_detail(lanes: &[LanePayload]) -> Option<String> {
+    if let [lane] = lanes {
+        if lane.state.is_active()
+            && lane.rate_unit.as_deref() == Some("B/s")
+            && lane.detail.is_some()
+        {
+            return lane.detail.clone();
+        }
+    }
     if lanes.is_empty() {
         return None;
     }
@@ -1390,6 +1466,36 @@ mod tests {
         assert_eq!(snap3.percent, Some(100.0));
         assert_eq!(snap3.state, BuildState::Completed);
         assert_eq!(snap3.eta_seconds, Some(0));
+    }
+
+    #[test]
+    fn transfer_speed_updates_without_increment_and_clears_on_verification() {
+        let build = BuildReporter::new("rates", "Transfers").with_transport(TransportMode::Off);
+        let upload = build.lane("up", "Upload");
+        upload.set_progress(50, 100, "files");
+        assert!(upload.feed_line("5,555B  30%  2MiB/s  0:04:12"));
+        let snap = build.snapshot();
+        assert_eq!(snap.percent, Some(30.0));
+        assert_eq!(snap.total, None);
+        assert_eq!(snap.rate, Some(2097152.0));
+        assert_eq!(
+            snap.detail.as_deref(),
+            Some("Syncing · 2.00 MiB/s · 4m 12s left")
+        );
+        assert_eq!(snap.rate_unit.as_deref(), Some("B/s"));
+        assert_eq!(snap.eta_seconds, Some(252));
+        assert!(upload.feed_line("6,666B  30%  1MiB/s  0:08:24"));
+        assert_eq!(build.snapshot().rate, Some(1048576.0));
+        assert!(upload.feed_line("1.4GiB  32%  123kB/s  0:38:40"));
+        assert_eq!(build.snapshot().rate, Some(125952.0));
+        assert!(upload.feed_line("9,999B  100%  1MiB/s  0:08:24 (xfr#1, to-chk=0/2)"));
+        assert_eq!(build.snapshot().state, BuildState::Normal);
+        assert_eq!(build.snapshot().eta_seconds, None);
+        upload.set_state(BuildState::Indeterminate);
+        let snap = build.snapshot();
+        assert_eq!(snap.state, BuildState::Indeterminate);
+        assert!(snap.rate.is_none() && snap.percent.is_none() && snap.eta_seconds.is_none());
+        assert!(snap.lanes[0].detail.is_none());
     }
 
     #[test]

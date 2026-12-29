@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.3.2) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.3.3) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -56,6 +56,26 @@ fn main() {
     build.finish();
 }
 ```
+
+#### Upload and download meters
+
+`lane.feed_line(line)` recognizes rsync, curl, wget and aria2c transfer meters. A sample updates the percentage, numeric `rate` in `B/s` and remaining time. Meters can change speed several times at the same percentage. Unknown rates stay empty. Use `parse_transfer_line` when your log also contains unrelated messages or when you know the transfer direction.
+
+```rust
+use akcode_progress::{parse_transfer_line, BuildReporter, BuildState};
+
+let build = BuildReporter::new("rom-upload", "Release");
+let lane = build.lane("upload", "SourceForge");
+if let Some(sample) = parse_transfer_line("893,517,824B 26% 5.40MB/s 0:07:34") {
+    lane.set_transfer(&sample);
+    build.set_detail(sample.detail("Uploading to SourceForge"));
+}
+lane.set_state(BuildState::Indeterminate);
+build.set_detail("Checking remote checksums");
+// Finish or fail the job after verification.
+```
+
+Pass a fixed, trusted stage name to `detail`. A 100% transfer sample leaves the job running. Switching to indeterminate clears the old percentage, rate and ETA. Label each transfer separately when uploads and downloads overlap.
 
 #### Recover a failed lane
 

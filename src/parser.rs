@@ -31,10 +31,20 @@ pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
 
     parse_soong_or_cmake_or_ninja(trimmed)
         .or_else(|| parse_git_progress(trimmed))
-        .or_else(|| parse_aria2c(trimmed))
-        .or_else(|| parse_wget(trimmed))
-        .or_else(|| parse_rsync(trimmed))
-        .or_else(|| parse_curl_bar(trimmed))
+        .or_else(|| transfer_meter(trimmed))
+}
+
+/// Parse only native transfer meters, excluding build logs and OSC labels.
+pub fn parse_transfer_line(line: &str) -> Option<crate::TransferProgress> {
+    let clean = strip_ansi_sgr(line);
+    transfer_meter(clean.trim())?.transfer()
+}
+
+fn transfer_meter(line: &str) -> Option<ParsedProgress> {
+    parse_aria2c(line)
+        .or_else(|| parse_wget(line))
+        .or_else(|| parse_rsync(line))
+        .or_else(|| parse_curl_bar(line))
 }
 
 fn parse_osc94(line: &str) -> Option<ParsedProgress> {
@@ -203,7 +213,13 @@ fn parse_wget(line: &str) -> Option<ParsedProgress> {
         state: ProgressState::Running,
         percent: Some(pct.min(100)),
         label: Some("Downloading".to_string()),
-        detail: None,
+        detail: line
+            .rsplit_once(']')
+            .map(|(_, tail)| tail)
+            .unwrap_or_default()
+            .split_whitespace()
+            .find(|s| s.ends_with("/s") && crate::transfer::byte_rate(s).is_some())
+            .map(str::to_owned),
         eta,
     })
 }
@@ -215,10 +231,23 @@ fn parse_rsync(line: &str) -> Option<ParsedProgress> {
         return None;
     }
     let pct: u8 = tokens[1].strip_suffix('%')?.parse().ok()?;
-    if !tokens[2].ends_with("/s") {
+    let count = tokens[0].trim_end_matches(['B', 'i', 'k', 'K', 'M', 'G', 'T']);
+    if pct > 100
+        || !count.starts_with(|c: char| c.is_ascii_digit())
+        || !count
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b',' | b'.'))
+        || !tokens[2].ends_with("/s")
+        || crate::transfer::byte_rate(tokens[2]).is_none()
+    {
         return None;
     }
-    let eta = parse_hms_duration(tokens[3]);
+    // At the end of each file rsync prints elapsed time in the ETA column.
+    let eta = if pct == 100 || line.contains("(xfr#") {
+        None
+    } else {
+        parse_hms_duration(tokens[3])
+    };
     Some(ParsedProgress {
         state: ProgressState::Running,
         percent: Some(pct.min(100)),
@@ -232,7 +261,11 @@ fn parse_rsync(line: &str) -> Option<ParsedProgress> {
 fn parse_curl_bar(line: &str) -> Option<ParsedProgress> {
     if line.starts_with('#') {
         let pct_str = line.split_whitespace().last()?.strip_suffix('%')?;
-        let pct = pct_str.parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u8;
+        let pct = pct_str.parse::<f64>().ok()?;
+        if !(0.0..=100.0).contains(&pct) {
+            return None;
+        }
+        let pct = pct.round() as u8;
         return Some(ParsedProgress {
             state: ProgressState::Running,
             percent: Some(pct),
@@ -247,11 +280,13 @@ fn parse_curl_bar(line: &str) -> Option<ParsedProgress> {
         let pct: u8 = tokens[0].parse().ok()?;
         if pct <= 100 && tokens[8].contains(':') && tokens[10].contains(':') {
             let eta = parse_hms_duration(tokens[10]);
+            let upload =
+                tokens[4].parse::<u8>().ok()? > 0 || (tokens[3] == "0" && tokens[5] != "0");
             return Some(ParsedProgress {
                 state: ProgressState::Running,
                 percent: Some(pct),
-                label: Some("Downloading".to_string()),
-                detail: Some(format!("{}/s", tokens[11])),
+                label: Some(if upload { "Uploading" } else { "Downloading" }.to_string()),
+                detail: crate::transfer::byte_rate(tokens[11]).map(|_| format!("{}/s", tokens[11])),
                 eta,
             });
         }
@@ -274,15 +309,15 @@ pub fn parse_compact_duration(raw: &str) -> Option<Duration> {
             num.clear();
             match ch.to_ascii_lowercase() {
                 'h' => {
-                    total_secs += value * 3600;
+                    total_secs = total_secs.checked_add(value.checked_mul(3600)?)?;
                     found = true;
                 }
                 'm' => {
-                    total_secs += value * 60;
+                    total_secs = total_secs.checked_add(value.checked_mul(60)?)?;
                     found = true;
                 }
                 's' => {
-                    total_secs += value;
+                    total_secs = total_secs.checked_add(value)?;
                     found = true;
                 }
                 _ => break,
@@ -301,8 +336,10 @@ fn parse_hms_duration(raw: &str) -> Option<Duration> {
         .map(|p| p.parse::<u64>().ok())
         .collect::<Option<Vec<_>>>()?;
     match parts.as_slice() {
-        [h, m, s] => Some(Duration::from_secs(h * 3600 + m * 60 + s)),
-        [m, s] => Some(Duration::from_secs(m * 60 + s)),
+        [h, m, s] if *m < 60 && *s < 60 => Some(Duration::from_secs(
+            h.checked_mul(3600)?.checked_add(m * 60 + s)?,
+        )),
+        [m, s] if *s < 60 => Some(Duration::from_secs(m.checked_mul(60)?.checked_add(*s)?)),
         _ => None,
     }
 }

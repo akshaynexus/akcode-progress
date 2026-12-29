@@ -9,6 +9,7 @@ pub mod parser;
 #[cfg(feature = "resources")]
 pub mod resources;
 pub mod stages;
+pub mod transfer;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,10 +21,13 @@ pub use build::{IndicatifLaneBridge, IndicatifMultiBridge};
 pub use eta::{format_eta, EtaEstimator, RateEstimator};
 pub use http::{BuildPayload, EnvConfig, LanePayload, ProgressPayload, SingleLanePayload};
 pub use osc::{format_osc94, sanitize_osc_text, BuildState, ProgressState};
-pub use parser::{parse_compact_duration, parse_progress_line, ParsedProgress};
+pub use parser::{
+    parse_compact_duration, parse_progress_line, parse_transfer_line, ParsedProgress,
+};
 #[cfg(feature = "resources")]
 pub use resources::{ProcessTreeSampler, ResourceMetrics};
 pub use stages::StageProgress;
+pub use transfer::{format_byte_rate, TransferProgress};
 
 /// Backwards-compatible alias for the v0.1 single-task [`Progress`] reporter.
 pub type ProgressReporter = Progress;
