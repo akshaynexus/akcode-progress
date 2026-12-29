@@ -1,6 +1,6 @@
 [package]
 name = "akcode-progress"
-version = "0.3.4"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Zero-dependency multi-build, multi-lane progress, ETA, and process-tree telemetry reporter for AK Code, T3 Code, Ghostty, and OSC 9;4 terminals"

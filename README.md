@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.3.4) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.4.0) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, file upload/download transfers with AK Code UI display options, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -68,36 +68,70 @@ let build = BuildReporter::new("rom-upload", "Release");
 let lane = build.lane("upload", "SourceForge");
 if let Some(sample) = parse_transfer_line("893,517,824B 26% 5.40MB/s 0:07:34") {
     lane.set_transfer(&sample);
-    build.set_detail(sample.detail("Uploading to SourceForge"));
+    build.set_detail("Uploading to SourceForge");
 }
 lane.set_state(BuildState::Indeterminate);
 build.set_detail("Checking remote checksums");
 // Finish or fail the job after verification.
 ```
 
-#### Streaming uploads & multi-file upload batches
+#### Streaming uploads, downloads & AK Code UI display options
 
-Wrap any `std::io::Read` or `std::io::Write` stream with `lane.wrap_reader(...)` / `lane.wrap_writer(...)` (or coordinate multi-artifact release uploads with `build.upload_batch(...)`) for throttled live byte counters, EWMA throughput, ETA, resume offsets, retries without losing sibling progress, stall states, and post-upload verification:
+Wrap any `std::io::Read` or `std::io::Write` stream with `lane.wrap_reader(...)` / `lane.wrap_writer(...)` (or coordinate multi-file transfers with `build.upload_batch(...)` and `build.download_batch(...)`) for throttled live byte counters, EWMA throughput, ETA, resume offsets, retries without losing sibling progress, stall states, and post-transfer verification.
+
+Use `UiOptions::compact_transfer()` to start collapsed or `UiOptions::detailed_transfer()` to show the files immediately. Both show byte counts, speed and time remaining, and hide system resources. Override any field with `.show_speed(bool)`, `.show_eta(bool)`, `.show_bytes(bool)` or `.show_resources(bool)`. Start with `UiOptions::new()` to set only individual fields.
+
+`BuildReporter`, `LaneHandle` and `LaneUpsertReporter` support `.with_kind(TransferKind::Upload)`, `.with_kind(TransferKind::Download)` or `.with_kind(TransferKind::Build)`. Streaming adapters and batches infer the direction. A batch sets `.with_ui_options(...)` and `.with_transfer_target(...)` on its parent build. To distinguish concurrent transfers, set these on the individual files. Use short display labels for targets. Never include access tokens, signed URLs or private paths.
+
+The complete [upload](examples/upload_batch.rs) and [download](examples/download_batch.rs) examples use in-memory streams. Run them in an AK Code terminal with `cargo run --example upload_batch` or `cargo run --example download_batch`.
 
 ```rust
 use std::io;
-use akcode_progress::BuildReporter;
+use akcode_progress::{BuildReporter, UiOptions};
 
 let build = BuildReporter::new("release-upload", "AK Code 1.0.7");
 let batch = build
-    .upload_batch(2, total_bytes)
+    .upload_batch(1, dmg_size)
     .with_stage_prefix("Uploading to GitHub")
+    .with_transfer_target("GitHub Release v1.0.7")
+    .with_ui_options(UiOptions::detailed_transfer())
     .with_summary_lane("total", "All Artifacts");
 
-let dmg = batch.start_file("dmg", "AK-Code-1.0.7-arm64.dmg", dmg_size);
+let dmg = batch
+    .start_file("dmg", "AK-Code-1.0.7-arm64.dmg", dmg_size)
+    .with_transfer_target("releases/AK-Code-1.0.7-arm64.dmg");
 let mut reader = dmg.wrap_reader(file).with_offset(resume_offset);
 io::copy(&mut reader, &mut http_body)?;
 dmg.verifying("Verifying SHA-256");
 dmg.finish();
 
-batch.finish("Published 2 verified assets");
+batch.finish("Published verified asset");
 build.finish();
 ```
+
+For downloads use `build.download_batch(...)` and `file.wrap_writer(...)`.
+
+```rust
+use std::io::Write;
+use akcode_progress::{BuildReporter, UiOptions};
+
+let build = BuildReporter::new("firmware-download", "Firmware 2.4.0");
+let batch = build
+    .download_batch(1, image_size)
+    .with_transfer_target("cdn.example.com")
+    .with_ui_options(UiOptions::compact_transfer().show_eta(true));
+
+let img = batch.start_file("boot", "boot.img", image_size);
+let mut writer = img.wrap_writer(out_file);
+writer.write_all(&bytes)?;
+writer.flush()?;
+img.finish();
+build.finish();
+```
+
+AK Code's **Transfer display** switches take priority over reporter settings for the current client session. **Reset to defaults** restores the reporter settings. A file inherits any options it leaves unset from its parent build. These switches control presentation only. Keep numeric data in structured measurements so the user can hide it without losing the stage label.
+
+**Upgrading from 0.3** — `kind`, `transferTarget` and `ui` are optional on the wire. Existing callers that construct `BuildPayload`, `LanePayload` or `SingleLanePayload` with Rust struct literals should add `kind: None`, `transfer_target: None` and `ui: None`. The reporter APIs handle them automatically. Use `sample.detail(stage)` only for plain-text output when you want measurements embedded in a string.
 
 Pass a fixed, trusted stage name to `detail`. A 100% transfer sample leaves the job running. Switching to indeterminate clears the old percentage, rate and ETA. Label each transfer separately when uploads and downloads overlap.
 

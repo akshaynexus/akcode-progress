@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::eta::{EtaEstimator, RateEstimator};
 use crate::http::{
     BuildPayload, EnvConfig, HttpReporter, HttpTarget, LanePayload, SingleLanePayload,
+    TransferKind, UiOptions,
 };
 use crate::osc::{format_osc94, BuildState};
 use crate::parser::parse_progress_line;
@@ -20,8 +21,14 @@ use crate::{TransferProgress, TransportMode};
 
 const OSC_MIN_INTERVAL: Duration = Duration::from_millis(120);
 
+fn transfer_label(value: impl Into<String>) -> Option<String> {
+    let label = value.into();
+    (!label.trim().is_empty()).then_some(label)
+}
+
 struct LaneState {
     transferring: bool,
+    summary_id: Option<String>,
     id: String,
     label: String,
     detail: Option<String>,
@@ -35,6 +42,9 @@ struct LaneState {
     eta_seconds: Option<u64>,
     explicit_eta: Option<Duration>,
     pid: Option<u32>,
+    kind: Option<TransferKind>,
+    transfer_target: Option<String>,
+    ui: Option<UiOptions>,
     #[cfg(feature = "resources")]
     resources: Option<ResourceMetrics>,
     eta_estimator: EtaEstimator,
@@ -45,6 +55,7 @@ impl LaneState {
     fn new(id: String, label: String) -> Self {
         Self {
             transferring: false,
+            summary_id: None,
             id,
             label,
             detail: None,
@@ -58,6 +69,9 @@ impl LaneState {
             eta_seconds: None,
             explicit_eta: None,
             pid: None,
+            kind: None,
+            transfer_target: None,
+            ui: None,
             #[cfg(feature = "resources")]
             resources: None,
             eta_estimator: EtaEstimator::new(),
@@ -68,6 +82,9 @@ impl LaneState {
     fn clear_transfer(&mut self) {
         if self.transferring {
             self.transferring = false;
+            self.current = None;
+            self.total = None;
+            self.unit = None;
             self.detail = None;
             self.percent = None;
             self.rate = None;
@@ -81,7 +98,13 @@ impl LaneState {
 
     fn reset_failure(&mut self) {
         if self.state == BuildState::Error {
-            *self = Self::new(self.id.clone(), self.label.clone());
+            *self = Self {
+                summary_id: self.summary_id.take(),
+                kind: self.kind,
+                transfer_target: self.transfer_target.take(),
+                ui: self.ui,
+                ..Self::new(self.id.clone(), self.label.clone())
+            };
         }
     }
 
@@ -107,6 +130,9 @@ impl LaneState {
             rate_unit: self.rate_unit.clone(),
             eta_seconds: eta,
             pid: self.pid,
+            kind: self.kind,
+            transfer_target: self.transfer_target.clone(),
+            ui: self.ui,
             #[cfg(feature = "resources")]
             resources: self.resources.clone(),
         }
@@ -120,6 +146,9 @@ struct BuildStateInner {
     explicit_detail: Option<String>,
     explicit_state: Option<BuildState>,
     pid: Option<u32>,
+    kind: Option<TransferKind>,
+    transfer_target: Option<String>,
+    ui: Option<UiOptions>,
     thread_id: Option<String>,
     terminal_id: Option<String>,
     transport: TransportMode,
@@ -143,7 +172,13 @@ impl BuildStateInner {
             }
         }
 
-        let rollup = rollup_progress(&lane_payloads);
+        // A batch summary already accounts for its files, including those still queued.
+        let rollup = rollup_selected(lane_payloads.iter().filter(|lane| {
+            self.lanes[&lane.id]
+                .summary_id
+                .as_ref()
+                .is_none_or(|id| !self.lanes.contains_key(id))
+        }));
         let agg_state = self
             .explicit_state
             .unwrap_or_else(|| rollup_state(&lane_payloads));
@@ -156,6 +191,7 @@ impl BuildStateInner {
             .explicit_detail
             .clone()
             .or_else(|| rollup_detail(&lane_payloads));
+        let kind = self.kind.or_else(|| rollup_kind(&lane_payloads));
 
         BuildPayload {
             id: self.id.clone(),
@@ -171,6 +207,9 @@ impl BuildStateInner {
             rate_unit: rollup.rate_unit,
             eta_seconds: agg_eta,
             pid: self.pid,
+            kind,
+            transfer_target: self.transfer_target.clone(),
+            ui: self.ui,
             thread_id: self.thread_id.clone(),
             terminal_id: self.terminal_id.clone(),
             #[cfg(feature = "resources")]
@@ -385,6 +424,9 @@ impl BuildReporter {
                 explicit_detail: None,
                 explicit_state: None,
                 pid: Some(std::process::id()),
+                kind: None,
+                transfer_target: None,
+                ui: None,
                 thread_id: env.thread_id,
                 terminal_id: env.terminal_id,
                 transport,
@@ -422,6 +464,54 @@ impl BuildReporter {
             st.pid = Some(pid);
         }
         self
+    }
+
+    /// Sets the semantic kind (`Build`, `Upload`, or `Download`) for AK Code UI presentation.
+    pub fn with_kind(self, kind: TransferKind) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.kind = Some(kind);
+        }
+        self
+    }
+
+    /// Sets an optional remote/source/destination target label (e.g. `"GitHub Release"` or `"s3://releases"`).
+    pub fn with_transfer_target(self, target: impl Into<String>) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.transfer_target = transfer_label(target);
+        }
+        self
+    }
+
+    /// Sets structured AK Code UI display options for this build/transfer.
+    pub fn with_ui_options(self, ui: UiOptions) -> Self {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.ui = (!ui.is_empty()).then_some(ui);
+        }
+        self
+    }
+
+    /// Updates the semantic kind (`Build`, `Upload`, or `Download`) on an existing reporter.
+    pub fn set_kind(&self, kind: TransferKind) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.kind = Some(kind);
+        }
+        self.inner.emit(false);
+    }
+
+    /// Updates the optional transfer target label on an existing reporter.
+    pub fn set_transfer_target(&self, target: impl Into<String>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.transfer_target = transfer_label(target);
+        }
+        self.inner.emit(false);
+    }
+
+    /// Updates structured AK Code UI display options on an existing reporter.
+    pub fn set_ui_options(&self, ui: UiOptions) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.ui = (!ui.is_empty()).then_some(ui);
+        }
+        self.inner.emit(false);
     }
 
     /// Overrides the transport mode (`Auto`, `OscOnly`, `HttpOnly`, or `Off`).
@@ -510,6 +600,11 @@ impl BuildReporter {
         crate::UploadBatch::new(self, total_files, total_bytes)
     }
 
+    /// Creates a multi-file [`crate::DownloadBatch`] attached to this build reporter.
+    pub fn download_batch(&self, total_files: usize, total_bytes: u64) -> crate::DownloadBatch {
+        crate::DownloadBatch::new(self, total_files, total_bytes)
+    }
+
     /// Remove one owned lane and immediately send the remaining full snapshot.
     /// Returns false for a missing lane or a finalized build.
     pub fn remove_lane(&self, id: &str) -> bool {
@@ -580,6 +675,14 @@ pub struct LaneHandle {
 }
 
 impl LaneHandle {
+    pub(crate) fn covered_by(&self, summary: &LaneHandle) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.summary_id = Some(summary.lane_id.clone());
+            }
+        }
+    }
+
     /// Updates absolute count progress (`current / total`), auto-computing percentage,
     /// EWMA throughput (`rate` in `{unit}/s`), and EWMA `eta_seconds`.
     pub fn set_progress(&self, current: u64, total: u64, unit: impl Into<String>) {
@@ -672,6 +775,54 @@ impl LaneHandle {
         self.inner.emit(false);
     }
 
+    /// Builder-style shorthand for [`LaneHandle::set_kind`].
+    pub fn with_kind(self, kind: TransferKind) -> Self {
+        self.set_kind(kind);
+        self
+    }
+
+    /// Builder-style shorthand for [`LaneHandle::set_transfer_target`].
+    pub fn with_transfer_target(self, target: impl Into<String>) -> Self {
+        self.set_transfer_target(target);
+        self
+    }
+
+    /// Builder-style shorthand for [`LaneHandle::set_ui_options`].
+    pub fn with_ui_options(self, ui: UiOptions) -> Self {
+        self.set_ui_options(ui);
+        self
+    }
+
+    /// Sets the semantic kind (`Build`, `Upload`, or `Download`) for this lane.
+    pub fn set_kind(&self, kind: TransferKind) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.kind = Some(kind);
+            }
+        }
+        self.inner.emit(false);
+    }
+
+    /// Sets an optional source/destination/file target label for this lane.
+    pub fn set_transfer_target(&self, target: impl Into<String>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.transfer_target = transfer_label(target);
+            }
+        }
+        self.inner.emit(false);
+    }
+
+    /// Sets structured AK Code UI display options for this lane.
+    pub fn set_ui_options(&self, ui: UiOptions) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if let Some(lane) = st.lanes.get_mut(&self.lane_id) {
+                lane.ui = (!ui.is_empty()).then_some(ui);
+            }
+        }
+        self.inner.emit(false);
+    }
+
     /// Explicitly sets the lane's [`BuildState`] and flushes immediately on transitions.
     pub fn set_state(&self, state: BuildState) {
         let changed = {
@@ -727,6 +878,7 @@ impl LaneHandle {
                 lane.eta_estimator = EtaEstimator::new();
                 lane.transferring = true;
             }
+            lane.kind = lane.kind.or_else(|| sample.kind());
             if let (Some(done), Some(total)) = (sample.bytes_transferred, sample.total_bytes) {
                 lane.current = Some(done);
                 lane.total = Some(total);
@@ -738,7 +890,8 @@ impl LaneHandle {
             }
             lane.state = BuildState::Normal;
             lane.percent = Some(sample.percent.min(100).into());
-            lane.detail = Some(sample.detail(stage));
+            lane.detail =
+                (stage != sample.label || sample.kind().is_none()).then(|| stage.to_owned());
             lane.rate = sample.bytes_per_second.map(|v| v as f64);
             lane.rate_unit = lane.rate.map(|_| "B/s".to_owned());
             lane.explicit_eta = sample.eta;
@@ -906,6 +1059,9 @@ pub struct LaneUpsertReporter {
     rate_unit: Option<String>,
     eta_seconds: Option<u64>,
     pid: Option<u32>,
+    kind: Option<TransferKind>,
+    transfer_target: Option<String>,
+    ui: Option<UiOptions>,
     thread_id: Option<String>,
     terminal_id: Option<String>,
     transport: TransportMode,
@@ -962,6 +1118,9 @@ impl LaneUpsertReporter {
             rate_unit: None,
             eta_seconds: None,
             pid: Some(std::process::id()),
+            kind: None,
+            transfer_target: None,
+            ui: None,
             thread_id: env.thread_id,
             terminal_id: env.terminal_id,
             transport,
@@ -985,6 +1144,68 @@ impl LaneUpsertReporter {
     pub fn pid(mut self, pid: u32) -> Self {
         self.pid = Some(pid);
         self
+    }
+
+    /// Sets the semantic kind (`Build`, `Upload`, or `Download`) for this lane upsert.
+    pub fn with_kind(mut self, kind: TransferKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    /// Sets an optional source/destination/file target label for this lane upsert.
+    pub fn with_transfer_target(mut self, target: impl Into<String>) -> Self {
+        self.transfer_target = transfer_label(target);
+        self
+    }
+
+    /// Sets structured AK Code UI display options for this lane upsert.
+    pub fn with_ui_options(mut self, ui: UiOptions) -> Self {
+        self.ui = (!ui.is_empty()).then_some(ui);
+        self
+    }
+
+    /// Updates the semantic kind on an existing single-lane reporter.
+    pub fn set_kind(&mut self, kind: TransferKind) {
+        self.kind = Some(kind);
+        self.emit(false);
+    }
+
+    /// Updates the optional transfer target label on an existing single-lane reporter.
+    pub fn set_transfer_target(&mut self, target: impl Into<String>) {
+        self.transfer_target = transfer_label(target);
+        self.emit(false);
+    }
+
+    /// Updates structured AK Code UI display options on an existing single-lane reporter.
+    pub fn set_ui_options(&mut self, ui: UiOptions) {
+        self.ui = (!ui.is_empty()).then_some(ui);
+        self.emit(false);
+    }
+
+    /// Applies one transfer sample using its direction label (`"Uploading"`, `"Downloading"`, or `"Syncing"`).
+    pub fn set_transfer(&mut self, sample: &TransferProgress) {
+        self.set_transfer_with_stage(sample.label, sample);
+    }
+
+    /// Applies one transfer sample with a custom trusted stage label.
+    pub fn set_transfer_with_stage(&mut self, stage: &str, sample: &TransferProgress) {
+        self.kind = self.kind.or_else(|| sample.kind());
+        if let (Some(done), Some(total)) = (sample.bytes_transferred, sample.total_bytes) {
+            self.current = Some(done);
+            self.total = Some(total);
+            self.unit = Some("B".to_owned());
+        } else {
+            self.current = None;
+            self.total = None;
+            self.unit = None;
+        }
+        self.state = BuildState::Normal;
+        self.percent = Some(sample.percent.min(100).into());
+        self.detail = (stage != sample.label || sample.kind().is_none()).then(|| stage.to_owned());
+        self.rate = sample.bytes_per_second.map(|v| v as f64);
+        self.rate_unit = self.rate.map(|_| "B/s".to_owned());
+        self.eta_seconds = sample.eta.map(|d| d.as_secs());
+        self.emit(false);
     }
 
     pub fn with_transport(mut self, mode: TransportMode) -> Self {
@@ -1053,6 +1274,9 @@ impl LaneUpsertReporter {
             rate_unit: self.rate_unit.clone(),
             eta_seconds: self.eta_seconds,
             pid: self.pid,
+            kind: self.kind,
+            transfer_target: self.transfer_target.clone(),
+            ui: self.ui,
             thread_id: self.thread_id.clone(),
             terminal_id: self.terminal_id.clone(),
             #[cfg(feature = "resources")]
@@ -1182,10 +1406,14 @@ pub struct RollupProgress {
 ///   (`sum(current.min(total)) / sum(total) * 100.0`).
 /// - Otherwise computes the arithmetic mean of all lanes with a determinate `percent`.
 pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
-    if lanes.is_empty() {
-        return RollupProgress::default();
-    }
+    rollup_selected(lanes.iter())
+}
 
+fn rollup_selected<'a>(lanes: impl Iterator<Item = &'a LanePayload>) -> RollupProgress {
+    let mut count = 0;
+    let mut percent_sum = 0.0;
+    let mut percent_count = 0;
+    let mut byte_rates_only = true;
     let mut weighted_current: u128 = 0;
     let mut weighted_total: u128 = 0;
     let mut weighted_count = 0usize;
@@ -1195,6 +1423,17 @@ pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
     let mut has_rate = false;
 
     for lane in lanes {
+        count += 1;
+        byte_rates_only &= lane.rate_unit.as_deref() == Some("B/s") || lane.state.is_terminal();
+        let percent = if lane.state == BuildState::Completed {
+            Some(100.0)
+        } else {
+            lane.percent.filter(|p| p.is_finite())
+        };
+        if let Some(value) = percent {
+            percent_count += 1;
+            percent_sum += value;
+        }
         if let (Some(cur), Some(tot)) = (lane.current, lane.total) {
             if tot > 0 {
                 let effective = if lane.state == BuildState::Completed {
@@ -1222,25 +1461,13 @@ pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
         }
     }
 
-    let pct_lanes: Vec<f64> = lanes
-        .iter()
-        .filter_map(|l| {
-            if l.state == BuildState::Completed {
-                Some(100.0)
-            } else {
-                l.percent.filter(|p| p.is_finite())
-            }
-        })
-        .collect();
-
-    let all_determinate_have_totals = weighted_count > 0 && weighted_count == lanes.len();
+    let all_determinate_have_totals = weighted_count > 0 && weighted_count == count;
     let percent = if all_determinate_have_totals && weighted_total > 0 {
         Some(round1(
             ((weighted_current as f64) / (weighted_total as f64)) * 100.0,
         ))
-    } else if !pct_lanes.is_empty() {
-        let sum: f64 = pct_lanes.iter().sum();
-        Some(round1(sum / (pct_lanes.len() as f64)))
+    } else if percent_count > 0 {
+        Some(round1(percent_sum / percent_count as f64))
     } else if weighted_total > 0 {
         Some(round1(
             ((weighted_current as f64) / (weighted_total as f64)) * 100.0,
@@ -1260,11 +1487,7 @@ pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
                 has_rate.then(|| round1(total_rate)),
                 has_rate.then_some(ru).flatten(),
             )
-        } else if lanes
-            .iter()
-            .all(|l| l.rate_unit.as_deref() == Some("B/s") || l.state.is_terminal())
-            && has_rate
-        {
+        } else if byte_rates_only && has_rate {
             // Native meters supply a rate even without a byte total.
             (
                 None,
@@ -1285,6 +1508,14 @@ pub fn rollup_progress(lanes: &[LanePayload]) -> RollupProgress {
         rate: agg_rate,
         rate_unit: agg_rate_unit,
     }
+}
+
+fn rollup_kind(lanes: &[LanePayload]) -> Option<TransferKind> {
+    let kind = lanes.first()?.kind?;
+    lanes
+        .iter()
+        .all(|lane| lane.kind == Some(kind))
+        .then_some(kind)
 }
 
 /// Computes overall build [`BuildState`] from its lanes.
@@ -1557,10 +1788,7 @@ mod tests {
         assert_eq!(snap.percent, Some(30.0));
         assert_eq!(snap.total, None);
         assert_eq!(snap.rate, Some(2097152.0));
-        assert_eq!(
-            snap.detail.as_deref(),
-            Some("Syncing · 2.00 MiB/s · 4m 12s left")
-        );
+        assert_eq!(snap.detail.as_deref(), Some("Syncing"));
         assert_eq!(snap.rate_unit.as_deref(), Some("B/s"));
         assert_eq!(snap.eta_seconds, Some(252));
         assert!(upload.feed_line("6,666B  30%  1MiB/s  0:08:24"));
@@ -1701,5 +1929,65 @@ mod tests {
         assert!(raw.contains("\"state\":\"completed\""));
         #[cfg(feature = "resources")]
         assert!(raw.contains("\"processCount\":"));
+    }
+
+    #[test]
+    fn rolls_up_transfer_kind_and_preserves_ui_options_across_retries() {
+        let build = BuildReporter::new("release-up", "Release Artifacts")
+            .with_transfer_target("GitHub Release")
+            .with_ui_options(UiOptions::detailed_transfer())
+            .with_transport(TransportMode::Off);
+        let dmg = build
+            .lane("dmg", "AK-Code.dmg")
+            .with_kind(TransferKind::Upload)
+            .with_transfer_target("releases/v0.4.0/AK-Code.dmg")
+            .with_ui_options(UiOptions::transfer().show_eta(false));
+        let snap = build.snapshot();
+        assert_eq!(snap.kind, Some(TransferKind::Upload));
+        assert_eq!(snap.transfer_target.as_deref(), Some("GitHub Release"));
+        assert_eq!(snap.ui, Some(UiOptions::detailed_transfer()));
+        assert_eq!(snap.lanes[0].kind, Some(TransferKind::Upload));
+        assert_eq!(
+            snap.lanes[0].transfer_target.as_deref(),
+            Some("releases/v0.4.0/AK-Code.dmg")
+        );
+        assert_eq!(
+            snap.lanes[0].ui,
+            Some(UiOptions::transfer().show_eta(false))
+        );
+
+        dmg.fail("Reset by peer");
+        assert!(dmg.retry("Retrying"));
+        let retried = dmg.snapshot().unwrap();
+        assert_eq!(retried.kind, Some(TransferKind::Upload));
+        assert_eq!(
+            retried.transfer_target.as_deref(),
+            Some("releases/v0.4.0/AK-Code.dmg")
+        );
+        assert_eq!(retried.ui, Some(UiOptions::transfer().show_eta(false)));
+
+        let download = build.download_batch(1, 10);
+        let _file = download.start_file("download", "Archive", 10);
+        assert_eq!(
+            build.snapshot().kind,
+            None,
+            "mixed directions belong on individual lanes"
+        );
+
+        let mut worker = LaneUpsertReporter::new("dl-job", "Firmware", "img", "firmware.img")
+            .with_kind(TransferKind::Download)
+            .with_transfer_target("https://mirror.example/firmware.img")
+            .with_ui_options(UiOptions::compact_transfer())
+            .with_transport(TransportMode::Off);
+        worker.set_transfer(
+            &TransferProgress::new("Downloading", 50)
+                .with_bytes(512, 1024)
+                .with_rate(128),
+        );
+        let lane_json = worker.snapshot().to_json();
+        assert!(lane_json.contains("\"kind\":\"download\""));
+        assert!(worker.snapshot().detail.is_none());
+        assert!(lane_json.contains("\"transferTarget\":\"https://mirror.example/firmware.img\""));
+        assert!(lane_json.contains("\"presentation\":\"compact\""));
     }
 }

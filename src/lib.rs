@@ -19,7 +19,10 @@ pub use build::{BuildReporter, LaneHandle, LaneUpsertReporter};
 #[cfg(feature = "indicatif")]
 pub use build::{IndicatifLaneBridge, IndicatifMultiBridge};
 pub use eta::{format_eta, EtaEstimator, RateEstimator};
-pub use http::{BuildPayload, EnvConfig, LanePayload, ProgressPayload, SingleLanePayload};
+pub use http::{
+    BuildPayload, EnvConfig, LanePayload, ProgressPayload, SingleLanePayload, TransferKind,
+    UiOptions, UiPresentation,
+};
 pub use osc::{format_osc94, sanitize_osc_text, BuildState, ProgressState};
 pub use parser::{
     parse_compact_duration, parse_progress_line, parse_transfer_line, ParsedProgress,
@@ -28,8 +31,9 @@ pub use parser::{
 pub use resources::{ProcessTreeSampler, ResourceMetrics};
 pub use stages::StageProgress;
 pub use transfer::{
-    format_byte_rate, format_bytes, parse_byte_size, ProgressReader, ProgressWriter,
-    TransferProgress, UploadBatch, UploadBatchSnapshot, UploadFileHandle,
+    format_byte_rate, format_bytes, parse_byte_size, DownloadBatch, DownloadBatchSnapshot,
+    DownloadFileHandle, ProgressReader, ProgressWriter, TransferFileHandle, TransferProgress,
+    UploadBatch, UploadBatchSnapshot, UploadFileHandle,
 };
 
 /// Backwards-compatible alias for the v0.1 single-task [`Progress`] reporter.

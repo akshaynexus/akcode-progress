@@ -214,6 +214,149 @@ impl ProgressPayload {
     }
 }
 
+/// Semantic kind of a progress build or lane, used by AK Code UI to display
+/// direction-specific indicators and transfer options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    /// Standard compilation, packaging, or generic build task.
+    Build,
+    /// File or artifact upload (local -> remote).
+    Upload,
+    /// File or artifact download (remote -> local).
+    Download,
+}
+
+impl TransferKind {
+    /// Wire value expected by AK Code v2 `POST /api/progress`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Upload => "upload",
+            Self::Download => "download",
+        }
+    }
+}
+
+/// Default presentation hint for AK Code progress strips and cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiPresentation {
+    /// Start collapsed in the compact single-line progress strip.
+    Compact,
+    /// Start expanded so transfer details and per-file lanes are immediately visible.
+    Expanded,
+}
+
+impl UiPresentation {
+    /// Wire value expected by AK Code v2 `POST /api/progress`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
+/// Structured AK Code UI display options for builds, uploads, and downloads.
+///
+/// Unset (`None`) fields defer to the parent build's options or AK Code's defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiOptions {
+    /// Initial collapsed (`Compact`) or expanded (`Expanded`) presentation.
+    pub presentation: Option<UiPresentation>,
+    /// Whether to display transfer/build speed (e.g. `14.2 MB/s`).
+    pub show_speed: Option<bool>,
+    /// Whether to display estimated time remaining (ETA).
+    pub show_eta: Option<bool>,
+    /// Whether to display byte or item progress counts (e.g. `852.1 MB / 3.20 GB`).
+    pub show_bytes: Option<bool>,
+    /// Whether to display CPU/RAM/Disk/process resource telemetry.
+    pub show_resources: Option<bool>,
+}
+
+impl UiOptions {
+    /// Creates an empty set of UI overrides (all fields unset).
+    pub const fn new() -> Self {
+        Self {
+            presentation: None,
+            show_speed: None,
+            show_eta: None,
+            show_bytes: None,
+            show_resources: None,
+        }
+    }
+
+    /// Preset for file uploads and downloads: shows speed, ETA, and byte progress while hiding
+    /// host CPU/RAM telemetry by default.
+    pub const fn transfer() -> Self {
+        Self {
+            presentation: None,
+            show_speed: Some(true),
+            show_eta: Some(true),
+            show_bytes: Some(true),
+            show_resources: Some(false),
+        }
+    }
+
+    /// Compact transfer preset (`UiOptions::transfer()` + [`UiPresentation::Compact`]).
+    pub const fn compact_transfer() -> Self {
+        Self::transfer().presentation(UiPresentation::Compact)
+    }
+
+    /// Detailed transfer preset (`UiOptions::transfer()` + [`UiPresentation::Expanded`]).
+    pub const fn detailed_transfer() -> Self {
+        Self::transfer().presentation(UiPresentation::Expanded)
+    }
+
+    /// Sets the initial AK Code presentation mode.
+    pub const fn presentation(mut self, presentation: UiPresentation) -> Self {
+        self.presentation = Some(presentation);
+        self
+    }
+
+    /// Shorthand for `.presentation(UiPresentation::Expanded)`.
+    pub const fn expanded(self) -> Self {
+        self.presentation(UiPresentation::Expanded)
+    }
+
+    /// Shorthand for `.presentation(UiPresentation::Compact)`.
+    pub const fn compact(self) -> Self {
+        self.presentation(UiPresentation::Compact)
+    }
+
+    /// Controls whether throughput/speed is shown.
+    pub const fn show_speed(mut self, show: bool) -> Self {
+        self.show_speed = Some(show);
+        self
+    }
+
+    /// Controls whether estimated time remaining (ETA) is shown.
+    pub const fn show_eta(mut self, show: bool) -> Self {
+        self.show_eta = Some(show);
+        self
+    }
+
+    /// Controls whether transferred/total byte or item counts are shown.
+    pub const fn show_bytes(mut self, show: bool) -> Self {
+        self.show_bytes = Some(show);
+        self
+    }
+
+    /// Controls whether host CPU/RAM/Disk/process telemetry is shown.
+    pub const fn show_resources(mut self, show: bool) -> Self {
+        self.show_resources = Some(show);
+        self
+    }
+
+    /// Returns `true` when no UI option fields are set.
+    pub const fn is_empty(&self) -> bool {
+        self.presentation.is_none()
+            && self.show_speed.is_none()
+            && self.show_eta.is_none()
+            && self.show_bytes.is_none()
+            && self.show_resources.is_none()
+    }
+}
+
 /// One lane inside an AK Code v2 [`BuildPayload`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanePayload {
@@ -229,6 +372,9 @@ pub struct LanePayload {
     pub rate_unit: Option<String>,
     pub eta_seconds: Option<u64>,
     pub pid: Option<u32>,
+    pub kind: Option<TransferKind>,
+    pub transfer_target: Option<String>,
+    pub ui: Option<UiOptions>,
     #[cfg(feature = "resources")]
     pub resources: Option<ResourceMetrics>,
 }
@@ -273,6 +419,12 @@ impl LanePayload {
         if let Some(pid) = self.pid {
             out.push_str(&format!(",\"pid\":{pid}"));
         }
+        write_transfer_meta_json(
+            out,
+            self.kind,
+            self.transfer_target.as_deref(),
+            self.ui.as_ref(),
+        );
         #[cfg(feature = "resources")]
         if let Some(res) = &self.resources {
             out.push_str(",\"resources\":");
@@ -298,6 +450,9 @@ pub struct BuildPayload {
     pub rate_unit: Option<String>,
     pub eta_seconds: Option<u64>,
     pub pid: Option<u32>,
+    pub kind: Option<TransferKind>,
+    pub transfer_target: Option<String>,
+    pub ui: Option<UiOptions>,
     pub thread_id: Option<String>,
     pub terminal_id: Option<String>,
     #[cfg(feature = "resources")]
@@ -359,6 +514,12 @@ impl BuildPayload {
         if let Some(pid) = self.pid {
             out.push_str(&format!(",\"pid\":{pid}"));
         }
+        write_transfer_meta_json(
+            &mut out,
+            self.kind,
+            self.transfer_target.as_deref(),
+            self.ui.as_ref(),
+        );
         if let Some(thread_id) = &self.thread_id {
             out.push_str(",\"threadId\":");
             push_json_string(&mut out, thread_id);
@@ -408,6 +569,9 @@ pub struct SingleLanePayload {
     pub rate_unit: Option<String>,
     pub eta_seconds: Option<u64>,
     pub pid: Option<u32>,
+    pub kind: Option<TransferKind>,
+    pub transfer_target: Option<String>,
+    pub ui: Option<UiOptions>,
     pub thread_id: Option<String>,
     pub terminal_id: Option<String>,
     #[cfg(feature = "resources")]
@@ -464,6 +628,12 @@ impl SingleLanePayload {
         if let Some(pid) = self.pid {
             out.push_str(&format!(",\"pid\":{pid}"));
         }
+        write_transfer_meta_json(
+            &mut out,
+            self.kind,
+            self.transfer_target.as_deref(),
+            self.ui.as_ref(),
+        );
         if let Some(thread_id) = &self.thread_id {
             out.push_str(",\"threadId\":");
             push_json_string(&mut out, thread_id);
@@ -479,6 +649,54 @@ impl SingleLanePayload {
         }
         out.push('}');
         out
+    }
+}
+
+fn write_transfer_meta_json(
+    out: &mut String,
+    kind: Option<TransferKind>,
+    transfer_target: Option<&str>,
+    ui: Option<&UiOptions>,
+) {
+    if let Some(kind) = kind {
+        out.push_str(",\"kind\":");
+        push_json_string(out, kind.wire_name());
+    }
+    if let Some(target) = transfer_target.filter(|t| !t.trim().is_empty()) {
+        out.push_str(",\"transferTarget\":");
+        push_json_string(out, target);
+    }
+    if let Some(ui) = ui.filter(|u| !u.is_empty()) {
+        out.push_str(",\"ui\":{");
+        let mut first = true;
+        let mut comma = |o: &mut String| {
+            if !first {
+                o.push(',');
+            }
+            first = false;
+        };
+        if let Some(presentation) = ui.presentation {
+            comma(out);
+            out.push_str("\"presentation\":");
+            push_json_string(out, presentation.wire_name());
+        }
+        if let Some(v) = ui.show_speed {
+            comma(out);
+            out.push_str(&format!("\"showSpeed\":{v}"));
+        }
+        if let Some(v) = ui.show_eta {
+            comma(out);
+            out.push_str(&format!("\"showEta\":{v}"));
+        }
+        if let Some(v) = ui.show_bytes {
+            comma(out);
+            out.push_str(&format!("\"showBytes\":{v}"));
+        }
+        if let Some(v) = ui.show_resources {
+            comma(out);
+            out.push_str(&format!("\"showResources\":{v}"));
+        }
+        out.push('}');
     }
 }
 
@@ -926,6 +1144,9 @@ mod tests {
             rate_unit: Some("objs/s".into()),
             eta_seconds: Some(21),
             pid: Some(42211),
+            kind: Some(TransferKind::Build),
+            transfer_target: None,
+            ui: Some(UiOptions::new().show_resources(true)),
             thread_id: Some("thread-1".into()),
             terminal_id: Some("term-1".into()),
             #[cfg(feature = "resources")]
@@ -955,6 +1176,8 @@ mod tests {
         assert!(json.contains("\"rateUnit\":\"objs/s\""));
         assert!(json.contains("\"etaSeconds\":21"));
         assert!(json.contains("\"pid\":42211"));
+        assert!(json.contains("\"kind\":\"build\""));
+        assert!(json.contains("\"ui\":{\"showResources\":true}"));
         assert!(json.contains("\"threadId\":\"thread-1\""));
         assert!(json.contains("\"terminalId\":\"term-1\""));
         #[cfg(feature = "resources")]
@@ -964,5 +1187,73 @@ mod tests {
             assert!(json.contains("\"gpuPercent\":null"));
             assert!(json.contains("\"sampledAt\":\"2026-12-27T02:00:00.000Z\""));
         }
+    }
+
+    #[test]
+    fn serializes_transfer_kind_target_and_ui_options_cleanly() {
+        let lane = LanePayload {
+            id: "dmg".into(),
+            label: "AK-Code.dmg".into(),
+            detail: Some("Uploading".into()),
+            percent: Some(42.0),
+            state: BuildState::Normal,
+            current: Some(420),
+            total: Some(1000),
+            unit: Some("B".into()),
+            rate: Some(1024.0),
+            rate_unit: Some("B/s".into()),
+            eta_seconds: Some(12),
+            pid: None,
+            kind: Some(TransferKind::Upload),
+            transfer_target: Some("GitHub Release".into()),
+            ui: Some(UiOptions::detailed_transfer()),
+            #[cfg(feature = "resources")]
+            resources: None,
+        };
+        let payload = BuildPayload {
+            id: "release-up".into(),
+            group_id: None,
+            label: "Release Upload".into(),
+            detail: None,
+            percent: Some(42.0),
+            state: BuildState::Normal,
+            current: Some(420),
+            total: Some(1000),
+            unit: Some("B".into()),
+            rate: Some(1024.0),
+            rate_unit: Some("B/s".into()),
+            eta_seconds: Some(12),
+            pid: None,
+            kind: Some(TransferKind::Upload),
+            transfer_target: Some("GitHub Release".into()),
+            ui: Some(UiOptions::compact_transfer().show_eta(false)),
+            thread_id: None,
+            terminal_id: None,
+            #[cfg(feature = "resources")]
+            resources: None,
+            lanes: vec![lane],
+        };
+        let json = payload.to_json();
+        assert!(json.contains("\"kind\":\"upload\""));
+        assert!(json.contains("\"transferTarget\":\"GitHub Release\""));
+        assert!(json.contains(
+            "\"ui\":{\"presentation\":\"compact\",\"showSpeed\":true,\"showEta\":false,\"showBytes\":true,\"showResources\":false}"
+        ));
+        assert!(json.contains(
+            "\"ui\":{\"presentation\":\"expanded\",\"showSpeed\":true,\"showEta\":true,\"showBytes\":true,\"showResources\":false}"
+        ));
+
+        // Empty UI options and unset fields stay off the wire for full backwards compatibility.
+        let minimal = BuildPayload {
+            kind: None,
+            transfer_target: Some("   ".into()),
+            ui: Some(UiOptions::new()),
+            lanes: Vec::new(),
+            ..payload
+        };
+        let min_json = minimal.to_json();
+        assert!(!min_json.contains("\"kind\""));
+        assert!(!min_json.contains("\"transferTarget\""));
+        assert!(!min_json.contains("\"ui\""));
     }
 }

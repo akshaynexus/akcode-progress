@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     format_eta, BuildReporter, BuildState, EtaEstimator, LaneHandle, ParsedProgress, ProgressState,
-    RateEstimator,
+    RateEstimator, TransferKind, UiOptions,
 };
 
 const STREAM_EMIT_INTERVAL: Duration = Duration::from_millis(200);
@@ -53,6 +53,14 @@ impl ParsedProgress {
 }
 
 impl TransferProgress {
+    pub(crate) fn kind(&self) -> Option<TransferKind> {
+        match self.label {
+            "Uploading" => Some(TransferKind::Upload),
+            "Downloading" => Some(TransferKind::Download),
+            _ => None,
+        }
+    }
+
     /// Constructs a new transfer sample with a trusted direction label (`"Uploading"`, `"Downloading"`, or `"Syncing"`).
     pub fn new(label: &'static str, percent: u8) -> Self {
         Self {
@@ -79,7 +87,11 @@ impl TransferProgress {
 
     /// Attaches exact transferred and total byte counts.
     pub fn with_bytes(mut self, transferred: u64, total: u64) -> Self {
-        self.bytes_transferred = Some(transferred.min(total));
+        self.bytes_transferred = Some(if total == 0 {
+            transferred
+        } else {
+            transferred.min(total)
+        });
         self.total_bytes = Some(total);
         if total > 0 {
             self.percent = ((transferred.min(total) as f64 / total as f64) * 100.0)
@@ -213,7 +225,7 @@ fn parse_transfer_detail(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
 
 struct StreamTracker {
     lane: LaneHandle,
-    batch: Option<UploadFileHandle>,
+    batch: Option<TransferFileHandle>,
     direction: &'static str,
     stage: String,
     total_bytes: u64,
@@ -279,7 +291,7 @@ impl StreamTracker {
             return;
         }
         let now = Instant::now();
-        let should_emit = self.last_emit_at.map_or(true, |prev| {
+        let should_emit = self.last_emit_at.is_none_or(|prev| {
             now.duration_since(prev) >= self.min_interval
                 || self.transferred.saturating_sub(self.last_emit_bytes) >= self.min_bytes
                 || (self.total_bytes > 0 && self.transferred >= self.total_bytes)
@@ -291,9 +303,9 @@ impl StreamTracker {
 
     fn emit(&mut self, now: Instant, force: bool) {
         let effective_total = self.total_bytes.max(self.transferred);
-        let (rate, rate_eta) = self
-            .rate_estimator
-            .update_at(self.transferred, effective_total, now);
+        let (rate, rate_eta) =
+            self.rate_estimator
+                .update_at(self.transferred, effective_total, now);
         let percent = if self.total_bytes > 0 {
             ((self.transferred as f64 / self.total_bytes as f64) * 100.0)
                 .round()
@@ -307,9 +319,7 @@ impl StreamTracker {
             None
         };
         let mut sample = TransferProgress::new(self.direction, percent);
-        if self.total_bytes > 0 {
-            sample = sample.with_bytes(self.transferred, self.total_bytes);
-        }
+        sample = sample.with_bytes(self.transferred, self.total_bytes);
         if let Some(r) = rate.filter(|r| r.is_finite() && *r >= 0.0) {
             sample = sample.with_rate(r.round() as u64);
         }
@@ -456,9 +466,9 @@ pub struct UploadBatchSnapshot {
     pub eta: Option<Duration>,
 }
 
-struct FileUploadSlot {
+struct FileTransferSlot {
     total_bytes: u64,
-    uploaded_bytes: u64,
+    transferred_bytes: u64,
     offset_bytes: u64,
     finished: bool,
     failed: bool,
@@ -468,17 +478,18 @@ struct FileUploadSlot {
     last_emit_bytes: u64,
 }
 
-struct UploadBatchInner {
+struct BatchInner {
+    direction: &'static str,
     stage_prefix: String,
     summary_lane: Option<LaneHandle>,
     total_files: usize,
     total_bytes: u64,
     rate_estimator: RateEstimator,
-    files: Vec<FileUploadSlot>,
+    files: Vec<FileTransferSlot>,
     last_summary_emit: Option<Instant>,
 }
 
-impl UploadBatchInner {
+impl BatchInner {
     fn snapshot(&mut self, now: Instant) -> UploadBatchSnapshot {
         let completed_files = self.files.iter().filter(|f| f.finished).count();
         let failed_files = self.files.iter().filter(|f| f.failed).count();
@@ -490,12 +501,12 @@ impl UploadBatchInner {
         let bytes_uploaded: u64 = self
             .files
             .iter()
-            .map(|f| f.uploaded_bytes)
+            .map(|f| f.transferred_bytes)
             .fold(0u64, u64::saturating_add);
         let effective_bytes: u64 = self
             .files
             .iter()
-            .map(|f| f.uploaded_bytes.saturating_sub(f.offset_bytes))
+            .map(|f| f.transferred_bytes.saturating_sub(f.offset_bytes))
             .fold(0u64, u64::saturating_add);
         let total_bytes = self.total_bytes.max(
             self.files
@@ -509,9 +520,11 @@ impl UploadBatchInner {
                 .map(|f| f.offset_bytes)
                 .fold(0u64, u64::saturating_add),
         );
-        let (raw_rate, raw_eta) = self
-            .rate_estimator
-            .update_at(effective_bytes, effective_total.max(effective_bytes), now);
+        let (raw_rate, raw_eta) = self.rate_estimator.update_at(
+            effective_bytes,
+            effective_total.max(effective_bytes),
+            now,
+        );
         let rate = raw_rate
             .filter(|r| r.is_finite() && *r >= 0.0)
             .map(|r| r.round() as u64);
@@ -558,7 +571,7 @@ impl UploadBatchInner {
                 "{} ({}/{} files)",
                 self.stage_prefix, snap.completed_files, snap.total_files
             );
-            let mut sample = TransferProgress::new("Uploading", pct);
+            let mut sample = TransferProgress::new(self.direction, pct);
             if snap.total_bytes > 0 {
                 sample = sample.with_bytes(snap.bytes_uploaded, snap.total_bytes);
             }
@@ -581,16 +594,26 @@ impl UploadBatchInner {
 #[derive(Clone)]
 pub struct UploadBatch {
     build: BuildReporter,
-    inner: Arc<Mutex<UploadBatchInner>>,
+    inner: Arc<Mutex<BatchInner>>,
 }
 
 impl UploadBatch {
     /// Creates a new upload batch attached to `build`.
     pub fn new(build: &BuildReporter, total_files: usize, total_bytes: u64) -> Self {
+        Self::new_transfer(build, total_files, total_bytes, "Uploading")
+    }
+
+    fn new_transfer(
+        build: &BuildReporter,
+        total_files: usize,
+        total_bytes: u64,
+        direction: &'static str,
+    ) -> Self {
         Self {
             build: build.clone(),
-            inner: Arc::new(Mutex::new(UploadBatchInner {
-                stage_prefix: "Uploading".to_owned(),
+            inner: Arc::new(Mutex::new(BatchInner {
+                direction,
+                stage_prefix: direction.to_owned(),
                 summary_lane: None,
                 total_files,
                 total_bytes,
@@ -609,7 +632,19 @@ impl UploadBatch {
         self
     }
 
-    /// Adds a dedicated aggregate summary lane (for example `"upload-total"`) updated alongside per-file lanes.
+    /// Set a display-safe destination label. Never pass credentials or signed URLs.
+    pub fn with_transfer_target(self, target: impl Into<String>) -> Self {
+        self.build.set_transfer_target(target);
+        self
+    }
+
+    /// Sets the build's display defaults. Individual file lanes can override them.
+    pub fn with_ui_options(self, ui: UiOptions) -> Self {
+        self.build.set_ui_options(ui);
+        self
+    }
+
+    /// Add the summary before starting files so their bytes count once in the build total.
     pub fn with_summary_lane(self, lane_id: impl Into<String>, label: impl Into<String>) -> Self {
         let lane = self.build.lane(lane_id, label);
         if let Ok(mut st) = self.inner.lock() {
@@ -626,14 +661,14 @@ impl UploadBatch {
         total_bytes: u64,
     ) -> UploadFileHandle {
         let label = file_label.into();
-        let lane = self.build.lane(lane_id, label.clone());
+        let lane = self.build.lane(lane_id, label);
         let now = Instant::now();
-        let slot_index = {
+        let (slot_index, direction) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let idx = st.files.len();
-            st.files.push(FileUploadSlot {
+            st.files.push(FileTransferSlot {
                 total_bytes,
-                uploaded_bytes: 0,
+                transferred_bytes: 0,
                 offset_bytes: 0,
                 finished: false,
                 failed: false,
@@ -643,15 +678,19 @@ impl UploadBatch {
                 last_emit_bytes: 0,
             });
             st.emit_summary(now, true);
-            idx
+            if let Some(summary) = &st.summary_lane {
+                lane.covered_by(summary);
+            }
+            (idx, st.direction)
         };
-        let sample = TransferProgress::new("Uploading", 0).with_bytes(0, total_bytes);
-        lane.set_transfer_with_stage("Uploading", &sample);
-        UploadFileHandle {
+        let sample = TransferProgress::new(direction, 0).with_bytes(0, total_bytes);
+        lane.set_transfer_with_stage(direction, &sample);
+        TransferFileHandle {
             batch: Arc::clone(&self.inner),
             slot_index,
             lane,
-            stage: "Uploading".to_owned(),
+            direction,
+            stage: direction.to_owned(),
             total_bytes,
         }
     }
@@ -669,10 +708,8 @@ impl UploadBatch {
         if let Some(ref lane) = st.summary_lane {
             if snap.failed_files > 0 {
                 lane.fail(format!(
-                    "{}/{} files failed ({} uploaded)",
-                    snap.failed_files,
-                    snap.total_files,
-                    format_bytes(snap.bytes_uploaded)
+                    "{}/{} files failed",
+                    snap.failed_files, snap.total_files
                 ));
             } else {
                 lane.set_detail(detail);
@@ -682,20 +719,39 @@ impl UploadBatch {
     }
 }
 
-/// Handle for one file inside an [`UploadBatch`].
+/// Handle for one file in an [`UploadBatch`].
+pub type UploadFileHandle = TransferFileHandle;
+
+/// Handle for one file in a [`DownloadBatch`].
+pub type DownloadFileHandle = TransferFileHandle;
+
+/// A streaming file in either direction, with retry, resume and verification.
 #[derive(Clone)]
-pub struct UploadFileHandle {
-    batch: Arc<Mutex<UploadBatchInner>>,
+pub struct TransferFileHandle {
+    batch: Arc<Mutex<BatchInner>>,
     slot_index: usize,
+    direction: &'static str,
     lane: LaneHandle,
     stage: String,
     total_bytes: u64,
 }
 
-impl UploadFileHandle {
-    /// Customizes the stage text for this file (defaults to `"Uploading"`).
+impl TransferFileHandle {
+    /// Customizes the stage text for this file.
     pub fn with_stage(mut self, stage: impl Into<String>) -> Self {
         self.stage = stage.into();
+        self
+    }
+
+    /// Sets a source or destination label for this file lane.
+    pub fn with_transfer_target(self, target: impl Into<String>) -> Self {
+        self.lane.set_transfer_target(target);
+        self
+    }
+
+    /// Sets structured AK Code UI display options for this file lane.
+    pub fn with_ui_options(self, ui: UiOptions) -> Self {
+        self.lane.set_ui_options(ui);
         self
     }
 
@@ -704,7 +760,7 @@ impl UploadFileHandle {
         &self.lane
     }
 
-    /// Sets an initial byte offset for a resumed upload without inflating measured speed.
+    /// Sets an initial byte offset for a resumed transfer without inflating measured speed.
     pub fn set_offset(&self, offset: u64) {
         let now = Instant::now();
         let clamped = if self.total_bytes > 0 {
@@ -716,43 +772,43 @@ impl UploadFileHandle {
             let mut st = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = st.files.get_mut(self.slot_index) {
                 slot.offset_bytes = clamped;
-                slot.uploaded_bytes = clamped;
+                slot.transferred_bytes = clamped;
                 slot.last_emit_bytes = clamped;
                 slot.last_activity = now;
                 slot.rate_estimator = RateEstimator::new();
             }
             st.emit_summary(now, true);
         }
-        let sample = TransferProgress::new("Uploading", 0).with_bytes(clamped, self.total_bytes);
+        let sample = TransferProgress::new(self.direction, 0).with_bytes(clamped, self.total_bytes);
         self.lane.set_transfer_with_stage(&self.stage, &sample);
     }
 
-    /// Advances this file's uploaded byte count by `delta` bytes.
+    /// Advances this file's transferred byte count by `delta` bytes.
     pub fn advance(&self, delta: u64) {
         let next = {
             let st = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             st.files
                 .get(self.slot_index)
-                .map(|s| s.uploaded_bytes.saturating_add(delta))
+                .map(|s| s.transferred_bytes.saturating_add(delta))
                 .unwrap_or(delta)
         };
         self.set_bytes(next);
     }
 
-    /// Updates this file's absolute uploaded byte count, computing live rate & ETA.
-    pub fn set_bytes(&self, uploaded: u64) {
+    /// Updates this file's absolute transferred byte count, computing live rate & ETA.
+    pub fn set_bytes(&self, transferred: u64) {
         let now = Instant::now();
         let clamped = if self.total_bytes > 0 {
-            uploaded.min(self.total_bytes)
+            transferred.min(self.total_bytes)
         } else {
-            uploaded
+            transferred
         };
         let emit_sample = {
             let mut st = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             let sample = if let Some(slot) = st.files.get_mut(self.slot_index) {
-                slot.uploaded_bytes = clamped;
+                slot.transferred_bytes = clamped;
                 slot.last_activity = now;
-                let should_emit = slot.last_emit_at.map_or(true, |prev| {
+                let should_emit = slot.last_emit_at.is_none_or(|prev| {
                     now.duration_since(prev) >= STREAM_EMIT_INTERVAL
                         || clamped.saturating_sub(slot.last_emit_bytes) >= STREAM_EMIT_BYTES
                         || (self.total_bytes > 0 && clamped >= self.total_bytes)
@@ -764,7 +820,8 @@ impl UploadFileHandle {
                         .saturating_sub(slot.offset_bytes)
                         .max(effective);
                     let (raw_rate, raw_eta) =
-                        slot.rate_estimator.update_at(effective, effective_total, now);
+                        slot.rate_estimator
+                            .update_at(effective, effective_total, now);
                     let rate = raw_rate
                         .filter(|r| r.is_finite() && *r >= 0.0)
                         .map(|r| r.round() as u64);
@@ -775,7 +832,7 @@ impl UploadFileHandle {
                     };
                     slot.last_emit_at = Some(now);
                     slot.last_emit_bytes = clamped;
-                    let mut s = TransferProgress::new("Uploading", 0)
+                    let mut s = TransferProgress::new(self.direction, 0)
                         .with_bytes(clamped, self.total_bytes);
                     if let Some(r) = rate {
                         s = s.with_rate(r);
@@ -798,18 +855,30 @@ impl UploadFileHandle {
         }
     }
 
-    /// Wraps any [`Read`] stream so reading from it automatically drives this file and batch's upload progress.
-    pub fn wrap_reader<R: Read>(&self, reader: R) -> ProgressReader<R> {
+    fn stream_tracker(&self) -> StreamTracker {
         let mut tracker = StreamTracker::new(
             self.lane.clone(),
-            "Uploading",
+            self.direction,
             self.stage.clone(),
             self.total_bytes,
         );
         tracker.batch = Some(self.clone());
+        tracker
+    }
+
+    /// Track successful reads from an input stream.
+    pub fn wrap_reader<R: Read>(&self, reader: R) -> ProgressReader<R> {
         ProgressReader {
             inner: reader,
-            tracker,
+            tracker: self.stream_tracker(),
+        }
+    }
+
+    /// Track successful writes to an output stream.
+    pub fn wrap_writer<W: Write>(&self, writer: W) -> ProgressWriter<W> {
+        ProgressWriter {
+            inner: writer,
+            tracker: self.stream_tracker(),
         }
     }
 
@@ -821,25 +890,25 @@ impl UploadFileHandle {
             .is_some_and(|s| !s.finished && !s.failed && s.last_activity.elapsed() >= threshold)
     }
 
-    /// Marks this upload paused/stalled (for example during backoff or waiting for a slow remote).
+    /// Marks this transfer paused/stalled (for example during backoff or waiting for a slow remote).
     pub fn mark_stalled(&self, detail: impl Into<String>) {
         self.lane.set_detail(detail);
         self.lane.set_state(BuildState::Paused);
     }
 
-    /// Switches this file's lane to an indeterminate post-upload verification phase (e.g. checksum/digest check).
+    /// Switches this file's lane to an indeterminate post-transfer verification phase (e.g. checksum/digest check).
     pub fn verifying(&self, detail: impl Into<String>) {
-        self.lane.set_detail(detail);
         self.lane.set_state(BuildState::Indeterminate);
+        self.lane.set_detail(detail);
     }
 
-    /// Retries this file's upload after a transient error or disconnect without losing completed sibling files.
+    /// Retries this file's transfer after a transient error or disconnect without losing completed sibling files.
     pub fn retry(&self, detail: impl Into<String>) {
         let now = Instant::now();
         {
             let mut st = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = st.files.get_mut(self.slot_index) {
-                slot.uploaded_bytes = 0;
+                slot.transferred_bytes = 0;
                 slot.offset_bytes = 0;
                 slot.finished = false;
                 slot.failed = false;
@@ -853,18 +922,22 @@ impl UploadFileHandle {
         self.lane.retry(detail);
     }
 
-    /// Marks this file uploaded and verified.
+    /// Marks this file transferred and verified.
     pub fn finish(&self) {
-        self.finish_with_detail(format!("Uploaded {}", format_bytes(self.total_bytes)));
+        self.finish_with_detail(if self.direction == "Downloading" {
+            "Downloaded"
+        } else {
+            "Uploaded"
+        });
     }
 
-    /// Marks this file uploaded with a custom completion detail.
+    /// Marks this file transferred with a custom completion detail.
     pub fn finish_with_detail(&self, detail: impl Into<String>) {
         let now = Instant::now();
         {
             let mut st = self.batch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = st.files.get_mut(self.slot_index) {
-                slot.uploaded_bytes = self.total_bytes.max(slot.uploaded_bytes);
+                slot.transferred_bytes = self.total_bytes.max(slot.transferred_bytes);
                 slot.finished = true;
                 slot.failed = false;
                 slot.last_activity = now;
@@ -875,7 +948,7 @@ impl UploadFileHandle {
         self.lane.finish();
     }
 
-    /// Marks this file's upload as failed without failing sibling uploads.
+    /// Marks this file's transfer as failed without failing sibling files.
     pub fn fail(&self, reason: impl Into<String>) {
         let now = Instant::now();
         {
@@ -888,6 +961,78 @@ impl UploadFileHandle {
             st.emit_summary(now, true);
         }
         self.lane.fail(reason);
+    }
+}
+
+/// Point-in-time summary of a multi-file [`DownloadBatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadBatchSnapshot {
+    pub completed_files: usize,
+    pub failed_files: usize,
+    pub total_files: usize,
+    pub active_files: usize,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub bytes_per_second: Option<u64>,
+    pub eta: Option<Duration>,
+}
+
+/// A download batch uses the same byte accounting and retry logic as an [`UploadBatch`].
+#[derive(Clone)]
+pub struct DownloadBatch(UploadBatch);
+
+impl DownloadBatch {
+    pub fn new(build: &BuildReporter, total_files: usize, total_bytes: u64) -> Self {
+        Self(UploadBatch::new_transfer(
+            build,
+            total_files,
+            total_bytes,
+            "Downloading",
+        ))
+    }
+
+    pub fn with_stage_prefix(self, prefix: impl Into<String>) -> Self {
+        Self(self.0.with_stage_prefix(prefix))
+    }
+
+    /// Use a display-safe description of the source. Never pass signed URLs or credentials.
+    pub fn with_transfer_target(self, target: impl Into<String>) -> Self {
+        Self(self.0.with_transfer_target(target))
+    }
+
+    pub fn with_ui_options(self, ui: UiOptions) -> Self {
+        Self(self.0.with_ui_options(ui))
+    }
+
+    pub fn with_summary_lane(self, lane_id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self(self.0.with_summary_lane(lane_id, label))
+    }
+
+    pub fn start_file(
+        &self,
+        lane_id: impl Into<String>,
+        file_label: impl Into<String>,
+        total_bytes: u64,
+    ) -> DownloadFileHandle {
+        self.0.start_file(lane_id, file_label, total_bytes)
+    }
+
+    pub fn snapshot(&self) -> DownloadBatchSnapshot {
+        let summary = self.0.snapshot();
+        DownloadBatchSnapshot {
+            completed_files: summary.completed_files,
+            failed_files: summary.failed_files,
+            total_files: summary.total_files,
+            active_files: summary.active_files,
+            bytes_downloaded: summary.bytes_uploaded,
+            total_bytes: summary.total_bytes,
+            bytes_per_second: summary.bytes_per_second,
+            eta: summary.eta,
+        }
+    }
+
+    pub fn finish(&self, detail: impl Into<String>) {
+        self.0.finish(detail)
     }
 }
 
@@ -988,8 +1133,7 @@ mod tests {
         assert_eq!(s3.bytes_transferred, Some(128 * 1024 * 1024));
         assert_eq!(s3.total_bytes, Some(512 * 1024 * 1024));
 
-        let aria =
-            parse_transfer_line("[#abc123 1MiB/4MiB(25%) CN:4 DL:345KiB ETA:40s]").unwrap();
+        let aria = parse_transfer_line("[#abc123 1MiB/4MiB(25%) CN:4 DL:345KiB ETA:40s]").unwrap();
         assert_eq!(aria.bytes_transferred, Some(1024 * 1024));
         assert_eq!(aria.total_bytes, Some(4 * 1024 * 1024));
     }
@@ -1034,8 +1178,8 @@ mod tests {
 
     #[test]
     fn progress_reader_and_upload_batch_track_retries_and_resumes() {
-        let build = BuildReporter::new("release-up", "Release Upload")
-            .with_transport(TransportMode::Off);
+        let build =
+            BuildReporter::new("release-up", "Release Upload").with_transport(TransportMode::Off);
         let batch = UploadBatch::new(&build, 2, 1024)
             .with_stage_prefix("Uploading to GitHub")
             .with_summary_lane("total", "Total Upload");
@@ -1072,5 +1216,65 @@ mod tests {
         assert_eq!(snap.bytes_uploaded, 1024);
         assert_eq!(snap.total_bytes, 1024);
         batch.finish("Published 2 assets");
+    }
+
+    #[test]
+    fn download_batch_and_ui_options_track_streamed_writes() {
+        let build = BuildReporter::new("firmware-dl", "Firmware Download")
+            .with_transport(TransportMode::Off);
+        let batch = build
+            .download_batch(2, 1024)
+            .with_stage_prefix("Downloading from mirror")
+            .with_transfer_target("cdn.example.com")
+            .with_ui_options(UiOptions::detailed_transfer())
+            .with_summary_lane("total", "All Images");
+
+        let img = batch
+            .start_file("boot", "boot.img", 512)
+            .with_transfer_target("cdn.example.com/boot.img");
+        let mut writer = img.wrap_writer(Vec::new());
+        writer.write_all(&[0x42u8; 512]).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.bytes_transferred(), 512);
+        img.verifying("Verifying SHA-256");
+        assert_eq!(
+            img.lane().snapshot().unwrap().detail.as_deref(),
+            Some("Verifying SHA-256")
+        );
+        img.finish();
+
+        let snap_payload = build.snapshot();
+        assert_eq!(snap_payload.kind, Some(TransferKind::Download));
+        assert_eq!(
+            snap_payload.transfer_target.as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(snap_payload.ui, Some(UiOptions::detailed_transfer()));
+        assert_eq!(snap_payload.lanes[1].kind, Some(TransferKind::Download));
+        assert_eq!(
+            snap_payload.lanes[1].transfer_target.as_deref(),
+            Some("cdn.example.com/boot.img")
+        );
+
+        let sys = batch.start_file("system", "system.img", 512);
+        let mut resumed = sys.wrap_writer(io::sink()).with_offset(128);
+        resumed.write_all(&[0; 384]).unwrap();
+        resumed.flush().unwrap();
+        assert_eq!(resumed.bytes_transferred(), 512);
+        assert_eq!(
+            sys.lane().snapshot().unwrap().kind,
+            Some(TransferKind::Download)
+        );
+        sys.finish();
+
+        let summary = batch.snapshot();
+        assert_eq!(summary.completed_files, 2);
+        assert_eq!(summary.bytes_downloaded, 1024);
+        assert_eq!(summary.total_bytes, 1024);
+        batch.finish("Downloaded 2 verified images");
+        let snapshot = build.snapshot();
+        assert_eq!(snapshot.current, Some(1024));
+        assert_eq!(snapshot.total, Some(1024));
+        assert_eq!(snapshot.state, BuildState::Completed);
     }
 }
