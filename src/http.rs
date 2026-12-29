@@ -5,8 +5,8 @@
 
 mod endpoint;
 pub(crate) use endpoint::HttpTarget;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -308,9 +308,17 @@ pub struct BuildPayload {
 impl BuildPayload {
     /// Serializes this payload as compact JSON matching AK Code v2 `POST /api/progress`.
     pub fn to_json(&self) -> String {
+        self.encode(None)
+    }
+
+    fn encode(&self, attempt_id: Option<&str>) -> String {
         let mut out = String::with_capacity(512);
         out.push_str("{\"id\":");
         push_json_string(&mut out, &self.id);
+        if let Some(id) = attempt_id {
+            out.push_str(",\"attemptId\":");
+            push_json_string(&mut out, id);
+        }
         if let Some(group_id) = &self.group_id {
             out.push_str(",\"groupId\":");
             push_json_string(&mut out, group_id);
@@ -364,16 +372,16 @@ impl BuildPayload {
             out.push_str(",\"resources\":");
             write_resources_json(&mut out, res);
         }
-        if !self.lanes.is_empty() {
-            out.push_str(",\"lanes\":[");
-            for (i, lane) in self.lanes.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                lane.write_json(&mut out);
+        // Full snapshots replace the previous lane set, even when empty.
+        // Independent workers use SingleLanePayload and omit this field.
+        out.push_str(",\"lanes\":[");
+        for (i, lane) in self.lanes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            out.push(']');
+            lane.write_json(&mut out);
         }
+        out.push(']');
         out.push('}');
         out
     }
@@ -610,6 +618,7 @@ impl Mailbox {
 }
 
 pub(crate) struct HttpReporter {
+    attempt_id: String,
     mailbox: Arc<Mailbox>,
     handle: Option<JoinHandle<()>>,
     task_session: Option<TaskSession>,
@@ -647,6 +656,7 @@ impl HttpReporter {
             handle,
             remote,
             task_session: None,
+            attempt_id: format!("{:016x}", RandomState::new().hash_one(std::process::id())),
         }
     }
 
@@ -663,7 +673,20 @@ impl HttpReporter {
                 lane.pid = None;
             }
         }
-        payload.to_json()
+        payload.encode(Some(&self.attempt_id))
+    }
+
+    pub(crate) fn cancel_json(&self, payload: &BuildPayload) -> Option<String> {
+        let thread_id = payload.thread_id.as_deref().filter(|id| !id.is_empty())?;
+        // No report label: an older endpoint must reject this as a report.
+        let mut out = String::from("{\"action\":\"cancel\",\"id\":");
+        push_json_string(&mut out, &payload.id);
+        out.push_str(",\"threadId\":");
+        push_json_string(&mut out, thread_id);
+        out.push_str(",\"attemptId\":");
+        push_json_string(&mut out, &self.attempt_id);
+        out.push('}');
+        Some(out)
     }
 
     pub(crate) fn lane_json(&self, mut payload: SingleLanePayload) -> String {
@@ -825,12 +848,24 @@ mod tests {
             handle: None,
             task_session: None,
             remote: true,
+            attempt_id: "test-attempt".to_owned(),
         };
         let build =
             crate::BuildReporter::new("test", "Build").with_transport(crate::TransportMode::Off);
         build.lane("compile", "Compile").set_pid(123);
         assert!(build.snapshot().to_json().contains("\"pid\":123"));
         assert!(!remote.build_json(build.snapshot()).contains("\"pid\":"));
+        let mut snapshot = build.snapshot();
+        snapshot.thread_id = Some("a\"b".into());
+        assert!(remote
+            .build_json(snapshot.clone())
+            .contains(r#""attemptId":"test-attempt""#));
+        assert_eq!(
+            remote.cancel_json(&snapshot).unwrap(),
+            r#"{"action":"cancel","id":"test","threadId":"a\"b","attemptId":"test-attempt"}"#
+        );
+        snapshot.thread_id = None;
+        assert!(remote.cancel_json(&snapshot).is_none());
         let lane = crate::LaneUpsertReporter::new("test", "Build", "link", "Link")
             .with_transport(crate::TransportMode::Off)
             .pid(456);

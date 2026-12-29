@@ -1,6 +1,6 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.3.3) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.3.4) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
 
 ## Features
 
@@ -59,7 +59,7 @@ fn main() {
 
 #### Upload and download meters
 
-`lane.feed_line(line)` recognizes rsync, curl, wget and aria2c transfer meters. A sample updates the percentage, numeric `rate` in `B/s` and remaining time. Meters can change speed several times at the same percentage. Unknown rates stay empty. Use `parse_transfer_line` when your log also contains unrelated messages or when you know the transfer direction.
+`lane.feed_line(line)` recognizes `rsync`, `curl`, `wget`, `aria2c`, `rclone`, `aws s3`, and `scp`/`sftp` transfer meters. A sample updates the percentage, byte counters (`current`/`total` in `B` when known), numeric `rate` in `B/s`, and remaining time. Meters can change speed several times at the same percentage. Unknown rates stay empty. Use `parse_transfer_line` when your log also contains unrelated messages or when you know the transfer direction.
 
 ```rust
 use akcode_progress::{parse_transfer_line, BuildReporter, BuildState};
@@ -75,7 +75,37 @@ build.set_detail("Checking remote checksums");
 // Finish or fail the job after verification.
 ```
 
+#### Streaming uploads & multi-file upload batches
+
+Wrap any `std::io::Read` or `std::io::Write` stream with `lane.wrap_reader(...)` / `lane.wrap_writer(...)` (or coordinate multi-artifact release uploads with `build.upload_batch(...)`) for throttled live byte counters, EWMA throughput, ETA, resume offsets, retries without losing sibling progress, stall states, and post-upload verification:
+
+```rust
+use std::io;
+use akcode_progress::BuildReporter;
+
+let build = BuildReporter::new("release-upload", "AK Code 1.0.7");
+let batch = build
+    .upload_batch(2, total_bytes)
+    .with_stage_prefix("Uploading to GitHub")
+    .with_summary_lane("total", "All Artifacts");
+
+let dmg = batch.start_file("dmg", "AK-Code-1.0.7-arm64.dmg", dmg_size);
+let mut reader = dmg.wrap_reader(file).with_offset(resume_offset);
+io::copy(&mut reader, &mut http_body)?;
+dmg.verifying("Verifying SHA-256");
+dmg.finish();
+
+batch.finish("Published 2 verified assets");
+build.finish();
+```
+
 Pass a fixed, trusted stage name to `detail`. A 100% transfer sample leaves the job running. Switching to indeterminate clears the old percentage, rate and ETA. Label each transfer separately when uploads and downloads overlap.
+
+#### Finish, cancel or replace work
+
+A `BuildReporter` owns a complete lane list. Use `build.remove_lane("upload")` to retire a stage while the same job continues. Removing the final lane sends an empty list. Independent workers sharing a build ID should use `LaneUpsertReporter` instead.
+
+Call `build.cancel()` when the operator stops a job. AK Code can withdraw an active build only for the matching thread and reporter attempt. A delayed cancellation from a previous attempt cannot dismiss its replacement. A shared task with independent lane updates retains its siblings. A cancelled job does not enter successful build history. Older servers reject this operation and expire stale rows on their usual timer. Without a thread ID the reporter records a failure. Use `build.fail(reason)` for genuine failures and `build.finish()` only after verifying the result.
 
 #### Recover a failed lane
 

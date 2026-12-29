@@ -2,7 +2,7 @@
 //! single-lane subprocess upserts, and cross-platform process-tree resource telemetry.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -209,6 +209,12 @@ struct BuildInner {
     sampler_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+enum Outcome {
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
 impl BuildInner {
     fn emit(&self, immediate: bool) {
         let (payload, transport, should_osc) = {
@@ -257,7 +263,13 @@ impl BuildInner {
         }
     }
 
-    fn finalize(&self, final_state: BuildState, reason: Option<String>) {
+    fn finalize(&self, outcome: Outcome) {
+        let cancelled = matches!(outcome, Outcome::Cancelled);
+        let (final_state, reason) = match outcome {
+            Outcome::Finished => (BuildState::Completed, None),
+            Outcome::Failed(reason) => (BuildState::Error, Some(reason)),
+            Outcome::Cancelled => (BuildState::Error, Some("Cancelled".into())),
+        };
         self.sampler_stop.signal();
         if let Ok(mut handle) = self.sampler_thread.lock() {
             if let Some(h) = handle.take() {
@@ -297,7 +309,11 @@ impl BuildInner {
         };
 
         if matches!(transport, TransportMode::Auto | TransportMode::OscOnly) {
-            let osc_state = payload.state.to_osc_state();
+            let osc_state = if cancelled {
+                crate::ProgressState::Clear
+            } else {
+                payload.state.to_osc_state()
+            };
             let osc_pct = payload.percent.map(|p| p.round().clamp(0.0, 100.0) as u8);
             let seq = format_osc94(osc_state, osc_pct, Some(&payload.label));
             let mut stderr = io::stderr().lock();
@@ -310,7 +326,13 @@ impl BuildInner {
         }
         if let Ok(mut guard) = self.http.lock() {
             if let Some(mut http) = guard.take() {
-                http.finish_json(Some(http.build_json(payload)));
+                let message = if cancelled {
+                    http.cancel_json(&payload)
+                        .unwrap_or_else(|| http.build_json(payload))
+                } else {
+                    http.build_json(payload)
+                };
+                http.finish_json(Some(message));
             }
         }
     }
@@ -318,7 +340,7 @@ impl BuildInner {
 
 impl Drop for BuildInner {
     fn drop(&mut self) {
-        self.finalize(BuildState::Completed, None);
+        self.finalize(Outcome::Finished);
     }
 }
 
@@ -483,6 +505,25 @@ impl BuildReporter {
         }
     }
 
+    /// Creates a multi-file [`crate::UploadBatch`] attached to this build reporter.
+    pub fn upload_batch(&self, total_files: usize, total_bytes: u64) -> crate::UploadBatch {
+        crate::UploadBatch::new(self, total_files, total_bytes)
+    }
+
+    /// Remove one owned lane and immediately send the remaining full snapshot.
+    /// Returns false for a missing lane or a finalized build.
+    pub fn remove_lane(&self, id: &str) -> bool {
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.finished || st.lanes.remove(id).is_none() {
+                return false;
+            }
+            st.lane_order.retain(|key| key != id);
+        }
+        self.inner.emit(true);
+        true
+    }
+
     /// Sets an explicit build-level detail string (overrides the auto-generated lane summary).
     pub fn set_detail(&self, detail: impl Into<String>) {
         if let Ok(mut st) = self.inner.state.lock() {
@@ -516,12 +557,18 @@ impl BuildReporter {
 
     /// Marks the entire build completed and flushes the final update immediately.
     pub fn finish(&self) {
-        self.inner.finalize(BuildState::Completed, None);
+        self.inner.finalize(Outcome::Finished);
+    }
+
+    /// Withdraw this attempt from an AK Code thread after intentional cancellation.
+    /// Without a thread, cancellation is reported as an error.
+    pub fn cancel(&self) {
+        self.inner.finalize(Outcome::Cancelled);
     }
 
     /// Marks the entire build failed with `reason` and flushes immediately.
     pub fn fail(&self, reason: impl Into<String>) {
-        self.inner.finalize(BuildState::Error, Some(reason.into()));
+        self.inner.finalize(Outcome::Failed(reason.into()));
     }
 }
 
@@ -660,9 +707,15 @@ impl LaneHandle {
         self.inner.emit(false);
     }
 
-    /// Apply one transfer sample, including rate changes at the same percentage.
+    /// Apply one transfer sample using its direction label (`"Uploading"`, `"Downloading"`, or `"Syncing"`).
     /// Use an indeterminate state for the subsequent validation phase.
     pub fn set_transfer(&self, sample: &TransferProgress) {
+        self.set_transfer_with_stage(sample.label, sample);
+    }
+
+    /// Apply one transfer sample with a custom trusted stage name (e.g. `"Uploading to GitHub"`).
+    /// Populates structured byte counters (`current`/`total`/`unit: "B"`) when present on `sample`.
+    pub fn set_transfer_with_stage(&self, stage: &str, sample: &TransferProgress) {
         let changed = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(lane) = st.lanes.get_mut(&self.lane_id) else {
@@ -674,19 +727,45 @@ impl LaneHandle {
                 lane.eta_estimator = EtaEstimator::new();
                 lane.transferring = true;
             }
-            lane.current = None;
-            lane.total = None;
-            lane.unit = None;
+            if let (Some(done), Some(total)) = (sample.bytes_transferred, sample.total_bytes) {
+                lane.current = Some(done);
+                lane.total = Some(total);
+                lane.unit = Some("B".to_owned());
+            } else {
+                lane.current = None;
+                lane.total = None;
+                lane.unit = None;
+            }
             lane.state = BuildState::Normal;
             lane.percent = Some(sample.percent.min(100).into());
-            lane.detail = Some(sample.detail(sample.label));
+            lane.detail = Some(sample.detail(stage));
             lane.rate = sample.bytes_per_second.map(|v| v as f64);
             lane.rate_unit = lane.rate.map(|_| "B/s".to_owned());
             lane.explicit_eta = sample.eta;
-            lane.eta_seconds = None;
+            lane.eta_seconds = sample.eta.map(|d| d.as_secs());
             prev != lane.state
         };
         self.inner.emit(changed);
+    }
+
+    /// Wraps any [`Read`] stream to automatically emit throttled upload byte counts, EWMA speed, and ETA.
+    pub fn wrap_reader<R: Read>(
+        &self,
+        reader: R,
+        total_bytes: u64,
+        stage: impl Into<String>,
+    ) -> crate::ProgressReader<R> {
+        crate::ProgressReader::new(reader, self.clone(), total_bytes, stage)
+    }
+
+    /// Wraps any [`Write`] stream to automatically emit throttled download/write byte counts, EWMA speed, and ETA.
+    pub fn wrap_writer<W: Write>(
+        &self,
+        writer: W,
+        total_bytes: u64,
+        stage: impl Into<String>,
+    ) -> crate::ProgressWriter<W> {
+        crate::ProgressWriter::new(writer, self.clone(), total_bytes, stage)
     }
 
     /// Parses one line of subprocess output (`curl`, `git`, `ninja`, `cmake`, Soong, OSC 9;4)
@@ -1496,6 +1575,24 @@ mod tests {
         assert_eq!(snap.state, BuildState::Indeterminate);
         assert!(snap.rate.is_none() && snap.percent.is_none() && snap.eta_seconds.is_none());
         assert!(snap.lanes[0].detail.is_none());
+    }
+
+    #[test]
+    fn removing_the_last_owned_lane_emits_an_explicit_empty_snapshot() {
+        let build = BuildReporter::new("job", "Release").with_transport(TransportMode::Off);
+        let old = build.lane("upload", "Upload");
+        let other = build.lane("check", "Check");
+        assert!(build.remove_lane("upload"));
+        assert!(!build.remove_lane("upload"));
+        old.set_percent(30.0);
+        assert_eq!(build.snapshot().lanes.len(), 1);
+        assert!(other.snapshot().is_some());
+        assert!(build.remove_lane("check"));
+        assert!(build.snapshot().to_json().contains(r#""lanes":[]"#));
+        build.cancel();
+        build.finish();
+        assert_eq!(build.snapshot().state, BuildState::Error);
+        assert_eq!(build.snapshot().detail.as_deref(), Some("Cancelled"));
     }
 
     #[test]

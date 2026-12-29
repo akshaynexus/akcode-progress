@@ -27,7 +27,10 @@ pub use parser::{
 #[cfg(feature = "resources")]
 pub use resources::{ProcessTreeSampler, ResourceMetrics};
 pub use stages::StageProgress;
-pub use transfer::{format_byte_rate, TransferProgress};
+pub use transfer::{
+    format_byte_rate, format_bytes, parse_byte_size, ProgressReader, ProgressWriter,
+    TransferProgress, UploadBatch, UploadBatchSnapshot, UploadFileHandle,
+};
 
 /// Backwards-compatible alias for the v0.1 single-task [`Progress`] reporter.
 pub type ProgressReporter = Progress;
