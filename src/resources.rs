@@ -1,7 +1,7 @@
 //! Cross-platform, zero-dependency, zero-panic process-tree resource telemetry sampler.
 //!
 //! Walks `root_pid` and all descendant child processes to measure:
-//! - Aggregate CPU % (normalized where 100% = 1 full CPU core; multi-core builds can exceed 100%)
+//! - Aggregate CPU % of available capacity across all logical processors
 //! - Aggregate RSS RAM (`memoryBytes`) and monotonic Peak RSS (`peakMemoryBytes`)
 //! - Disk read & write throughput (`diskReadBytesPerSec`, `diskWriteBytesPerSec`)
 //! - Process count (`processCount`) and thread count (`threadCount`)
@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Snapshot of system resources consumed by a build or lane process tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceMetrics {
+    /// Share of total CPU capacity, from 0 to 100.
     pub cpu_percent: Option<f64>,
     pub memory_bytes: u64,
     pub peak_memory_bytes: u64,
@@ -52,6 +53,7 @@ struct PrevPidSample {
 #[derive(Debug, Default)]
 pub struct ProcessTreeSampler {
     prev: HashMap<u32, PrevPidSample>,
+    logical_cpus: Option<usize>,
     peak_memory_bytes: u64,
 }
 
@@ -136,7 +138,12 @@ impl ProcessTreeSampler {
         }
 
         Some(ResourceMetrics {
-            cpu_percent: has_cpu_delta.then(|| round1(cpu_pct_sum)),
+            cpu_percent: has_cpu_delta.then(|| {
+                let cpus = self.logical_cpus.get_or_insert_with(|| {
+                    std::thread::available_parallelism().map_or(1, |n| n.get())
+                });
+                host_cpu_percent(cpu_pct_sum, *cpus)
+            }),
             memory_bytes: total_rss,
             peak_memory_bytes: self.peak_memory_bytes,
             disk_read_bytes_per_sec: has_read_delta.then(|| round1(read_bps_sum)),
@@ -148,6 +155,10 @@ impl ProcessTreeSampler {
             sampled_at: format_utc_timestamp(SystemTime::now()),
         })
     }
+}
+
+fn host_cpu_percent(percent: f64, logical_cpus: usize) -> f64 {
+    round1(percent / logical_cpus.max(1) as f64).min(100.0)
 }
 
 fn round1(v: f64) -> f64 {
@@ -810,6 +821,13 @@ fn collect_tree_samples(_roots: &[u32]) -> Vec<(u32, PidRawSample)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_tree_uses_total_cpu_capacity() {
+        assert_eq!(host_cpu_percent(200.0, 8), 25.0);
+        assert_eq!(host_cpu_percent(1000.0, 32), 31.3);
+        assert_eq!(host_cpu_percent(812.0, 8), 100.0);
+    }
 
     #[test]
     fn parses_linux_proc_stat_with_spaces_and_parens_in_comm() {

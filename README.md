@@ -1,6 +1,8 @@
 # akcode-progress
 
-Lightweight Rust crate (v0.4.0) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, file upload/download transfers with AK Code UI display options, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+Lightweight Rust crate (v0.4.1) with **zero mandatory dependencies** for reporting live progress (0–100%), parallel build lanes, file upload/download transfers with AK Code UI display options, EWMA ETAs, and cross-platform process-tree resource telemetry (CPU %, RAM, Peak RAM, Disk I/O, process & thread counts) directly into **AK Code** (Web, Desktop Dock/Taskbar, Mobile, `/system` Active Builds) as well as standard **OSC `9;4`** terminals (Ghostty, Windows Terminal, iTerm2).
+
+CPU usage is a percentage of the machine’s total available logical CPU capacity. On an eight-core machine, two fully occupied logical cores account for 25%. For custom reports, pass `cpu_percent` in the range 0–100.
 
 ## Features
 

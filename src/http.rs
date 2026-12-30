@@ -713,7 +713,7 @@ fn write_resources_json(out: &mut String, r: &ResourceMetrics) {
     if let Some(cpu) = r.cpu_percent.filter(|v| v.is_finite()) {
         comma(out);
         out.push_str("\"cpuPercent\":");
-        push_json_f64(out, cpu);
+        push_json_f64(out, cpu.clamp(0.0, 100.0));
     }
     comma(out);
     out.push_str(&format!("\"memoryBytes\":{}", r.memory_bytes));
@@ -1182,7 +1182,7 @@ mod tests {
         assert!(json.contains("\"terminalId\":\"term-1\""));
         #[cfg(feature = "resources")]
         {
-            assert!(json.contains("\"cpuPercent\":210.0"));
+            assert!(json.contains("\"cpuPercent\":100.0"));
             assert!(json.contains("\"peakMemoryBytes\":4294967296"));
             assert!(json.contains("\"gpuPercent\":null"));
             assert!(json.contains("\"sampledAt\":\"2026-12-27T02:00:00.000Z\""));
